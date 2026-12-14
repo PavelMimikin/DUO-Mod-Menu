@@ -15,6 +15,9 @@ pub struct Settings {
     pub minute_slot: u8,
     pub weather_index: u8,
     pub mode: u8,
+    /// Configurable navigation and action shortcuts. Bit 8 means Ctrl+key for shortcuts only.
+    pub nav_keys: [u32; 6],
+    pub shortcuts: [u32; 8],
     pub autosave: bool,
     pub pings: bool,
     pub chime: bool,
@@ -67,6 +70,8 @@ impl Default for Settings {
             minute_slot: 0,
             weather_index: 0,
             mode: 0,
+            nav_keys: [0x26,0x28,0x25,0x27,0x0D,0x08],
+            shortcuts: [0x21,0x22,0x130,0x123,0x72,0x150,0x09,0x109],
             autosave: true,
             pings: true,
             chime: true,
@@ -132,6 +137,13 @@ impl Settings {
         d.minute_slot = d.minute_slot.min(11);
         d.weather_index = d.weather_index.min(150);
         d.mode = d.mode.min(1); // migrate the retired training mode to free roam
+        let defaults = Self::default();
+        for (i,key) in d.nav_keys.iter_mut().enumerate() {
+            if !crate::input::is_nav_bindable_vk(*key) { *key=defaults.nav_keys[i]; }
+        }
+        for (i,key) in d.shortcuts.iter_mut().enumerate() {
+            if *key>0x1FE || !crate::input::is_bindable_vk(*key&0xff) { *key=defaults.shortcuts[i]; }
+        }
         d.follow = d.follow.min(2);
         d.near = d.near.min(2);
         d.gap = d.gap.min(2);

@@ -674,6 +674,7 @@ fn run_ui_input_loop(
         let vk = ctrl.config.voice_key;
         let can_talk = vk != 0 && ctrl.config.voice && ctrl.session_connected();
         let vk_down = can_talk
+            && !ctrl.ui.menu.is_open()
             && !ctrl.ui.is_typing_text()
             && crate::input::foreground_is_our_process()
             && crate::input::key_down(vk as i32);
@@ -772,9 +773,10 @@ fn run_ui_input_loop(
         overlays_were_animating = animating;
 
         let typing = ctrl.ui.is_typing_text();
-        let mut fx = if ctrl.is_binding() {
-            match key_capture.poll() {
-                Some(input::BindPress::Key(vk)) => ctrl.finish_binding(Some(vk)),
+        let was_binding=ctrl.is_binding();
+        let mut fx = if was_binding {
+            match key_capture.poll(ctrl.binding_accepts_nav()) {
+                Some(input::BindPress::Key(vk)) => { let chord=if ctrl.binding_accepts_ctrl() && input::key_down(0x11) {vk|0x100}else{vk}; ctrl.finish_binding(Some(chord)) },
                 Some(input::BindPress::Cancel) => ctrl.finish_binding(None),
                 None => crate::menu::MenuSideEffects::default(),
             }
@@ -802,6 +804,7 @@ fn run_ui_input_loop(
                 ctrl.config.menu_key,
                 ctrl.config.pad_combo,
                 ctrl.ui.menu.is_open(),
+                ctrl.config.duo.nav_keys,
             );
             let mut step_fx = ctrl.step_held(digital, now_ms);
 
@@ -823,10 +826,12 @@ fn run_ui_input_loop(
         // DUO keyboard shortcuts: edge-triggered and suppressed while editing text.
         let focus=input::foreground_is_our_process();
         let held=|vk|focus && input::key_down(vk);
-        let keys=[held(0x21)||held(0x6B)||held(0xBB),held(0x22)||held(0x6D)||held(0xBD),held(0x11)&&held(0x30),held(0x11)&&held(0x23),held(0x72),held(0x11)&&held(0x50)];
+        let keys=ctrl.config.duo.shortcuts.map(|vk| held((vk&0xff) as i32) && held(0x11)==(vk&0x100!=0));
         let old_keys=std::mem::replace(&mut ctrl.duo_keys,keys);
-        if !typing && !ctrl.ui.is_typing_text() && !ctrl.is_binding() && ctrl.ui.menu.confirm_dialog.is_none() {
+        if !was_binding && !typing && !ctrl.ui.is_typing_text() && !ctrl.is_binding() && ctrl.ui.menu.confirm_dialog.is_none() {
             if ctrl.ui.menu.is_open(){
+                if keys[6]&&!old_keys[6] {ctrl.cycle_duo_tab(1);}
+                else if keys[7]&&!old_keys[7] {ctrl.cycle_duo_tab(-1);}
                 for (i,d) in [1i8,-1,0].into_iter().enumerate(){
                     if keys[i]&&!old_keys[i]{fx.save_config |= ctrl.duo_zoom(d);break}
                 }
@@ -836,7 +841,7 @@ fn run_ui_input_loop(
                 ctrl.road_action("d_pin",&mut fx);
             }else if keys[4] && !old_keys[4] {
                 let c=&ctrl.config;
-                if ![c.menu_key,c.voice_key,c.chat_key,c.scoreboard_key,c.interact_key,c.duel_accept_key,c.duel_decline_key,c.skeleton_probe_key,c.mirror_model_key,c.skeleton_dump_key].contains(&0x72) {
+                if ![c.menu_key,c.voice_key,c.chat_key,c.scoreboard_key,c.interact_key,c.duel_accept_key,c.duel_decline_key,c.skeleton_probe_key,c.mirror_model_key,c.skeleton_dump_key].contains(&c.duo.shortcuts[4]) {
                     ctrl.next_radar(&mut fx);
                 }
             }
@@ -1201,6 +1206,7 @@ fn run_ui_input_loop(
         }
 
         // Sync HookHub input suppression flags & D3D12 overlay state (no-op if unchanged).
+        input::set_nav_block(ctrl.config.duo.nav_keys);
         sync_suppression_flags(
             ctrl.ui.menu.is_open(),
             ctrl.ui.is_typing_text() || ctrl.is_binding(),

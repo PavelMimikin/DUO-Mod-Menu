@@ -540,13 +540,13 @@ fn draw_notice(b: &mut QuadBuilder<'_>, n: &crate::model::NoticeView, vw: f32, y
 
 /// The key bar: (key, what it does) pairs for the page and the selected row. Arrow keys that only
 /// move the selection are not listed (0.14.0).
-fn revamp_footer_keys(menu: &Menu, page: &MenuPage) -> Vec<(&'static str, String)> {
+fn revamp_footer_keys(menu: &Menu, page: &MenuPage) -> Vec<(String, String)> {
     let back = if menu.page_stack.len() > 1 { "Назад" } else { "Закрыть" }.to_owned();
     if menu.is_editing_text() {
-        return vec![("Enter", "Готово".into()), ("Ctrl+V", "Вставить".into()), ("Esc", "Отмена".into())];
+        return vec![("Enter".into(), "Готово".into()), ("Ctrl+V".into(), "Вставить".into()), ("Esc".into(), "Отмена".into())];
     }
     let enter = match page.selected_item().map(|i| &i.kind) {
-        Some(MenuItemKind::Choice { .. }) => return vec![("\u{2190} \u{2192}", "Изменить".into()), ("Esc", back), ("↑ ↓", "Пункты".into())],
+        Some(MenuItemKind::Choice { .. }) => return vec![(format!("{} {}",menu.nav_labels[2],menu.nav_labels[3]), "Изменить".into()), (menu.nav_labels[5].clone(), back), (format!("{} {}",menu.nav_labels[0],menu.nav_labels[1]), "Пункты".into())],
         Some(MenuItemKind::Toggle { .. }) => "Переключить".to_owned(),
         Some(MenuItemKind::ServerRow(_)) => "Войти".to_owned(),
         Some(MenuItemKind::Submenu { .. }) => "Открыть".to_owned(),
@@ -554,7 +554,7 @@ fn revamp_footer_keys(menu: &Menu, page: &MenuPage) -> Vec<(&'static str, String
         _ => "Выбрать".to_owned(),
     };
     let enter = page.enter_hint.clone().unwrap_or(enter);
-    vec![("Enter", enter), ("Esc", back), ("↑ ↓", "Пункты".into())]
+    vec![(menu.nav_labels[4].clone(), enter), (menu.nav_labels[5].clone(), back), (format!("{} {}",menu.nav_labels[0],menu.nav_labels[1]), "Пункты".into())]
 }
 
 /// The footer: a divider and the key hints (the first one, what Enter does, in rose).
@@ -566,10 +566,11 @@ fn draw_revamp_footer(b: &mut QuadBuilder<'_>, panel: Rect, pad_x: f32, y: f32, 
     let cap_y = y + ((footer_h - cap_h) * 0.5).floor();
     let mut x = panel.x + pad_x;
     for (i, (key, what)) in revamp_footer_keys(menu, page).iter().enumerate() {
+        if page.id=="root" && i>1 {break;}
         x += t::key_hint(b, x, cap_y, cap_h, px, key, what, i == 0, scale, 255) + (18.0 * scale).round();
     }
     if menu.page("duo_world").is_some() && !menu.is_editing_text(){
-        let z=format!("PgUp / PgDn   ·   {}%",menu.zoom);
+        let z=format!("{}%",menu.zoom);
         let tx=panel.right()-pad_x-b.atlas.measure_text(px,&z).width;
         if tx>x{b.push_text(tx,cap_y+3.*scale,px,&z,t::TEXT2,false);}
     }
@@ -642,7 +643,8 @@ fn layout_menu_page_revamp(b: &mut QuadBuilder<'_>, menu: &Menu, page: &MenuPage
     let row_h = (if menu.page("duo_world").is_some() { if page.id == "root" { 48.0 } else if menu.compact { 38.0 } else { 48.0 } } else { 40.0 } * scale).round();
     let input_row_h = (66.0 * scale).round();
     let footer_h = (46.0 * scale).round();
-    let header_h = (66.0 * scale).round();
+    let tabs = page.id!="root" && menu.page("duo_world").is_some() && panel_w>=430.0*scale;
+    let header_h = (if tabs {96.0} else {66.0} * scale).round();
     let list_pad = (8.0 * scale).round();
     let item_px = (if menu.page("duo_world").is_some() { 16.0 } else { 14.0 } * scale).round();
     let hint_px = (12.0 * scale).round();
@@ -668,6 +670,7 @@ fn layout_menu_page_revamp(b: &mut QuadBuilder<'_>, menu: &Menu, page: &MenuPage
     let (full, panel) = menu_frame(b, menu, panel_w, header_h + list_pad * 2.0 + rows_total_h + footer_h, vw, vh, scale);
     let counter = if page.items.is_empty() { String::new() } else { format!("{} / {}", page.selected + 1, page.items.len()) };
     draw_header(b, panel, pad_x, menu, page, &counter, scale);
+    if tabs { draw_duo_tabs(b,menu,panel,pad_x,scale); }
 
     let mut cursor_y = panel.y + header_h + list_pad;
     let rows_start_y = cursor_y;
@@ -706,6 +709,23 @@ fn layout_menu_page_revamp(b: &mut QuadBuilder<'_>, menu: &Menu, page: &MenuPage
 
     draw_revamp_footer(b, panel, pad_x, cursor_y + list_pad, footer_h, menu, page, scale);
     full
+}
+
+/// Section strip; current section comes from the same retained menu stack as navigation.
+fn draw_duo_tabs(b:&mut QuadBuilder<'_>,menu:&Menu,panel:Rect,pad:f32,s:f32) {
+    let labels=[("duo","Онлайн"),("duo_solo","Игрок"),("duo_garage","Авто"),("duo_routes","Карта"),("duo_interface","HUD"),("settings","Опции"),("duo_search","Поиск")];
+    let active=menu.page_stack.get(1).map(String::as_str);
+    let w=(panel.w-2.0*pad)/labels.len() as f32;
+    let y=panel.y+69.0*s;
+    for (i,(id,label)) in labels.into_iter().enumerate() {
+        let x=panel.x+pad+i as f32*w;
+        let selected=active==Some(id);
+        if selected {b.push_round_rect(x,y,w-3.0*s,23.0*s,5.0*s,t::ACCENT_SOFT);}
+        let px=11.0*s;
+        let text=b.atlas.truncate_to_width(px,label,(w-6.0*s).max(1.0));
+        let tw=b.atlas.measure_text(px,&text).width;
+        b.push_text(x+(w-tw)*0.5,y+5.0*s,px,&text,if selected{t::ACCENT}else{t::MUTED},false);
+    }
 }
 
 /// The home page: a grid of cards, each with the game's icon in a soft badge, a name and one line

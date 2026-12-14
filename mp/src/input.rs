@@ -75,6 +75,7 @@ pub fn arm_close_latch(vk: u32) {
 }
 
 unsafe extern "system" fn mp_hub_blocks_vk(vk: u32, _user_data: usize) -> u8 {
+    if MP_INPUT_STATE.block_menu_nav.load(Ordering::Relaxed) && NAV_BLOCK.iter().any(|k| k.load(Ordering::Relaxed)==vk && vk!=0) { return 1; }
     let chat = CHAT_BLOCK_VK.load(Ordering::Relaxed);
     if chat != 0 && vk == chat {
         return 1;
@@ -183,6 +184,13 @@ pub fn set_duel_key_block(vks: [u32; 3]) {
 
 /// Keys that can't be bound: menu navigation (Enter, Esc, Backspace, arrows, numpad nav),
 /// modifiers, Caps Lock and the Windows / menu keys.
+pub fn is_nav_bindable_vk(vk:u32) -> bool {
+    (0x08..=0xFE).contains(&vk) && !matches!(vk,0x1B|0x10..=0x12|0x14|0x5B..=0x5D|0xA0..=0xA5)
+}
+static NAV_BLOCK:[AtomicU32;6]=[const { AtomicU32::new(0) };6];
+pub fn set_nav_block(keys:[u32;6]) {
+    for (slot,vk) in NAV_BLOCK.iter().zip(keys) { slot.store(vk,Ordering::Relaxed); }
+}
 pub fn is_bindable_vk(vk: u32) -> bool {
     (0x08..=0xFE).contains(&vk)
         && !matches!(
@@ -231,7 +239,7 @@ impl KeyCapture {
     }
 
     /// Esc / Backspace cancel; any bindable key is returned; other keys are ignored.
-    pub fn poll(&mut self) -> Option<BindPress> {
+    pub fn poll(&mut self, allow_nav:bool) -> Option<BindPress> {
         if !foreground_is_our_process() {
             return None;
         }
@@ -248,10 +256,10 @@ impl KeyCapture {
             let pressed = down && !self.prev[vk];
             self.prev[vk] = down;
             if pressed && result.is_none() {
-                if vk == 0x1B || vk == 0x08 {
+                if vk == 0x1B || (vk == 0x08 && !allow_nav) {
                     arm_close_latch(vk as u32);
                     result = Some(BindPress::Cancel);
-                } else if is_bindable_vk(vk as u32) {
+                } else if (if allow_nav { is_nav_bindable_vk(vk as u32) } else { is_bindable_vk(vk as u32) }) {
                     result = Some(BindPress::Key(vk as u32));
                 }
             }
@@ -724,6 +732,7 @@ impl InputPoller {
         menu_key_vk: u32,
         pad_combo: PadCombo,
         menu_open: bool,
+        nav:[u32;6],
     ) -> InputState {
         if !foreground_is_our_process() {
             return InputState::default();
@@ -742,12 +751,13 @@ impl InputPoller {
             };
         }
 
-        let kb_up = key_down(0x26) || key_down(0x68); // Up / Num8
-        let kb_down = key_down(0x28) || key_down(0x62); // Down / Num2
-        let kb_left = key_down(0x25) || key_down(0x64); // Left / Num4
-        let kb_right = key_down(0x27) || key_down(0x66); // Right / Num6
-        let kb_select = key_down(0x0D) || key_down(0x65); // Enter / Num5
-        let kb_back = key_down(0x08) || key_down(0x1B) || key_down(0x60); // Backspace / Esc / Num0
+        let held = |i:usize,default:u32,alternate:i32| key_down(nav[i] as i32) || (nav[i]==default && key_down(alternate));
+        let kb_up = held(0,0x26,0x68);
+        let kb_down = held(1,0x28,0x62);
+        let kb_left = held(2,0x25,0x64);
+        let kb_right = held(3,0x27,0x66);
+        let kb_select = held(4,0x0D,0x65);
+        let kb_back = held(5,0x08,0x60) || key_down(0x1B);
 
         InputState {
             open: kb_open || pad_open,

@@ -21,7 +21,7 @@ fn duo_interface(d: &ds::Settings) -> MenuPage {
                 d.zoom as usize,
             ),
             MenuItem::label("d_scale_keys", "Быстрые клавиши", "См. Настройки / Управление"),
-            MenuItem::action("d_zoom_reset", "Восстановить 100%   ·   Ctrl+0"),
+            MenuItem::action("d_zoom_reset", "Восстановить 100%"),
             flag_duo("d_compact", "Компактные строки", d.compact),
             MenuItem::label("sec_radar", "Мини-карта", ""),
             opts_duo(
@@ -30,7 +30,7 @@ fn duo_interface(d: &ds::Settings) -> MenuPage {
                 d.radar,
                 &rd::RADAR_NAMES,
             ),
-            flag_duo("d_radar_key", "Сменить приближение по F3", d.radar_key),
+            flag_duo("d_radar_key", "Горячая клавиша приближения", d.radar_key),
             MenuItem::label("sec_ui_layout", "Расположение", ""),
             MenuItem::submenu("d_speed_go", "Спидометр и приборы", "duo_speed"),
         ],
@@ -166,7 +166,7 @@ fn duo_routes(d: &ds::Settings) -> MenuPage {
             MenuItem::label("d_route_result", "Статус", "Поставьте метку на карте"),
             MenuItem::action("d_pin", "К метке на карте"),
             MenuItem::action("d_undo", "Вернуться назад").with_enabled(rd::status().1),
-            flag_duo("d_hotnav", "Быстрый переход   Ctrl+End", d.hotnav),
+            flag_duo("d_hotnav", "Горячая клавиша телепорта", d.hotnav),
             MenuItem::label("sec_pins", "Мои места", ""),
             opts_duo("d_slot", "Ячейка", d.spot, &["01", "02", "03", "04", "05"]),
             MenuItem::label(

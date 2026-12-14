@@ -178,10 +178,32 @@ pub enum BindTarget {
     InteractKey,
     DuelAcceptKey,
     DuelDeclineKey,
+    VoiceKey,
+    ScoreboardKey,
+    Nav(usize),
+    Shortcut(usize),
 }
 
 impl BindTarget {
-    const ALL: [BindTarget; 5] = [Self::MenuKey, Self::ChatKey, Self::InteractKey, Self::DuelAcceptKey, Self::DuelDeclineKey];
+    const ALL: [BindTarget; 21] = [Self::MenuKey, Self::ChatKey, Self::InteractKey, Self::DuelAcceptKey, Self::DuelDeclineKey,
+        Self::Nav(0), Self::Nav(1), Self::Nav(2), Self::Nav(3), Self::Nav(4), Self::Nav(5), Self::VoiceKey, Self::ScoreboardKey,
+        Self::Shortcut(0), Self::Shortcut(1), Self::Shortcut(2), Self::Shortcut(3), Self::Shortcut(4), Self::Shortcut(5), Self::Shortcut(6), Self::Shortcut(7)];
+    fn accepts(self, vk:u32) -> bool {
+        if matches!(self,Self::Nav(_)) {
+            crate::input::is_nav_bindable_vk(vk)
+        } else if matches!(self,Self::Shortcut(_)) {
+            vk<=0x1FE && crate::input::is_bindable_vk(vk&0xff)
+        } else { crate::input::is_bindable_vk(vk) }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::VoiceKey=>"Микрофон", Self::ScoreboardKey=>"Таблица игроков",
+            Self::Nav(i)=>["Вверх","Вниз","Влево / уменьшить","Вправо / увеличить","Выбрать / подтвердить","Назад"][i],
+            Self::Shortcut(i)=>["Увеличить меню","Уменьшить меню","Сбросить размер","Телепорт к точке карты","Приближение мини-карты","Метка по прицелу","Следующая вкладка","Предыдущая вкладка"][i],
+            _=>""
+        }
+    }
+    fn is_extra(self) -> bool { matches!(self,Self::VoiceKey|Self::ScoreboardKey|Self::Nav(_)|Self::Shortcut(_)) }
 
     /// Its row on the Settings page.
     fn row(self) -> &'static str {
@@ -191,6 +213,10 @@ impl BindTarget {
             Self::InteractKey => "settings_interact_key",
             Self::DuelAcceptKey => "settings_duel_accept_key",
             Self::DuelDeclineKey => "settings_duel_decline_key",
+            Self::VoiceKey => "bind_voice",
+            Self::ScoreboardKey => "bind_scoreboard",
+            Self::Nav(i) => ["bind_up","bind_down","bind_left","bind_right","bind_select","bind_back"][i],
+            Self::Shortcut(i) => ["bind_zoom_in","bind_zoom_out","bind_zoom_reset","bind_teleport","bind_radar","bind_ping","bind_tab_next","bind_tab_prev"][i],
         }
     }
 
@@ -201,6 +227,10 @@ impl BindTarget {
             Self::InteractKey => &mut c.interact_key,
             Self::DuelAcceptKey => &mut c.duel_accept_key,
             Self::DuelDeclineKey => &mut c.duel_decline_key,
+            Self::VoiceKey => &mut c.voice_key,
+            Self::ScoreboardKey => &mut c.scoreboard_key,
+            Self::Nav(i) => &mut c.duo.nav_keys[i],
+            Self::Shortcut(i) => &mut c.duo.shortcuts[i],
         }
     }
 }
@@ -266,7 +296,7 @@ pub struct MpMenuController {
     rejoin_tried_ms: Option<u64>,
     duo_refresh_ms:u64,
     duo_preview_requested: bool,
-    pub(crate) duo_keys:[bool;6],
+    pub(crate) duo_keys:[bool;8],
 }
 
 impl MpMenuController {
@@ -306,8 +336,9 @@ impl MpMenuController {
             rejoin_tried_ms: None,
             duo_refresh_ms:0,
             duo_preview_requested: false,
-            duo_keys:[false;6],
+            duo_keys:[false;8],
         };
+        ctrl.sync_key_rows();
         ctrl.sync_character_pages();
         ctrl.sync_account_page();
         ctrl.refresh_hud();
@@ -316,7 +347,7 @@ impl MpMenuController {
 
     /// Returns the formatted version badge (`"DUO 2.3 RU · Vice Link 0.17.1"`).
     pub fn version_badge() -> String {
-        format!("DUO 2.3 RU · Vice Link {MP_VERSION}{MP_PRERELEASE}")
+        format!("DUO 2.4 RU · Vice Link {MP_VERSION}{MP_PRERELEASE}")
     }
 
     /// Returns the formatted Gate 1 Preview HUD top-left string:
@@ -563,7 +594,7 @@ impl MpMenuController {
             "duo_hero", "duo_story", "duo_world", "duo_time", "duo_sky", "duo_city",
             "host_settings", "duel_settings", "duo_extras", "duo_solo", "duo_cheats", "duo_health",
             "duo_garage", "duo_service", "duo_routes", "duo_interface", "duo_speed", "duo_style",
-            "settings", "duo_storage", "about"];
+            "settings", "duo_controls", "duo_storage", "about"];
         if !query.is_empty() {
             for id in destinations {
                 if let Some(page) = self.ui.menu.page(id) {
@@ -591,8 +622,15 @@ impl MpMenuController {
     }
 
     /// True while Settings waits for a key press to rebind a key.
-    pub fn is_binding(&self) -> bool {
-        self.binding.is_some()
+    pub fn is_binding(&self) -> bool { self.binding.is_some() }
+    pub fn binding_accepts_nav(&self) -> bool { matches!(self.binding,Some(BindTarget::Nav(_))) }
+    pub fn binding_accepts_ctrl(&self) -> bool { matches!(self.binding,Some(BindTarget::Shortcut(_))) }
+    pub(crate) fn cycle_duo_tab(&mut self, step:isize) {
+        let pages = ["duo","duo_solo","duo_garage","duo_routes","duo_interface","settings","duo_search"];
+        let current = self.ui.menu.page_stack.get(1).map(String::as_str);
+        let index = pages.iter().position(|p| Some(*p)==current);
+        let next = match index { Some(i)=>(i as isize+step).rem_euclid(pages.len() as isize) as usize, None=>if step>0 {0}else{pages.len()-1} };
+        self.ui.with_menu_mut(|m| { m.page_stack.truncate(1); m.push_page(pages[next]); });
     }
 
     /// Show the outcome of an explicit write.
@@ -614,16 +652,19 @@ impl MpMenuController {
             return fx;
         };
         if let Some(vk) = vk {
-            // A key another row already uses: that row takes this one's old key (a swap).
             let old = *target.slot(&mut self.config);
-            for t in BindTarget::ALL {
-                if t != target && *t.slot(&mut self.config) == vk {
-                    *t.slot(&mut self.config) = old;
-                }
+            let conflicts: Vec<_> = BindTarget::ALL.into_iter()
+                .filter(|t| *t != target && *t.slot(&mut self.config) == vk).collect();
+            // The swap must be valid in both contexts (Ctrl shortcuts cannot become nav keys).
+            if target.accepts(vk) && conflicts.iter().all(|t| t.accepts(old)) && conflicts.len()<=1 {
+                for t in conflicts { *t.slot(&mut self.config) = old; }
+                *target.slot(&mut self.config) = vk;
+                fx.save_config = true;
+                fx.keybinds_changed = true;
+                crate::toasts::push(crate::toasts::ToastKind::Info,"Клавиша сохранена",std::time::Instant::now());
+            } else {
+                crate::toasts::push(crate::toasts::ToastKind::Warn,"Конфликт клавиш: выберите другую",std::time::Instant::now());
             }
-            *target.slot(&mut self.config) = vk;
-            fx.save_config = true;
-            fx.keybinds_changed = true;
         }
         self.sync_key_rows();
         self.refresh_hud();
@@ -635,10 +676,13 @@ impl MpMenuController {
             let name = vk_display_name(*t.slot(&mut self.config));
             self.set_choice_text("settings", t.row(), &name);
         }
+        let labels=self.config.duo.nav_keys.map(vk_display_name);
+        self.ui.with_menu_mut(|m| m.nav_labels=labels);
+        self.set_item_label("duo_extras","settings_voice",&format!("Голосовой чат ({})",vk_display_name(self.config.voice_key)));
     }
 
     fn set_choice_text(&mut self, page_id: &str, item_id: &str, text: &str) {
-        let page_id=if matches!(item_id,"settings_duel_accept_key"|"settings_duel_decline_key"|"settings_chat_key"|"settings_interact_key"){"duo_extras"}else{page_id};
+        let page_id=if item_id.starts_with("bind_"){"duo_controls"}else if matches!(item_id,"settings_duel_accept_key"|"settings_duel_decline_key"|"settings_chat_key"|"settings_interact_key"){"duo_extras"}else{page_id};
         self.ui.with_menu_mut(|m| {
             if let Some(page) = m.page_mut(page_id)
                 && let Some(item) = page.items.iter_mut().find(|i| i.id == item_id)
@@ -2445,6 +2489,7 @@ fn build_mp_menu(
     let mut profile_controls=duo_extras();
     let mut local=vec![
         MenuItem::submenu("d_storage_go","Сохранение настроек","duo_storage"),
+        MenuItem::submenu("d_controls_go","Управление и быстрые клавиши","duo_controls"),
         MenuItem::label("sec_general","Меню и управление",""),
     ];
     let mut network=Vec::new();
@@ -2472,6 +2517,15 @@ fn build_mp_menu(
     profile_controls=MenuPage::new("duo_extras","Сетевой профиль",network).with_wide(true);
     local.push(MenuItem::submenu("about","О моде","about"));
     let settings=MenuPage::new("settings","Настройки",local).with_wide(true);
+    let mut key_config=config.clone();
+    let mut bind_rows=vec![MenuItem::label("sec_bind_nav","Навигация","")];
+    for t in BindTarget::ALL.into_iter().filter(|t|t.is_extra()) {
+        if t==BindTarget::VoiceKey { bind_rows.push(MenuItem::label("sec_bind_online","Связь и игроки","")); }
+        if t==BindTarget::Shortcut(0) { bind_rows.push(MenuItem::label("sec_bind_actions","Быстрые действия","")); }
+        bind_rows.push(MenuItem::choice(t.row(),t.label(),vec![vk_display_name(*t.slot(&mut key_config))],0));
+    }
+    bind_rows.push(MenuItem::label("bind_recovery","Аварийный выход","Esc / Ctrl+F2"));
+    let controls=MenuPage::new("duo_controls","Управление",bind_rows).with_wide(true).with_max_visible_rows(12);
     let mut interface=duo_interface(&config.duo);
     interface.items.insert(0, MenuItem::label("sec_display", "Расположение и просмотр", ""));
     interface.items.splice(1..1, appearance);
@@ -2608,6 +2662,7 @@ fn build_mp_menu(
         player_action,
         chat,
         settings,
+        controls,
         about_page,
     ])
     .with_placement(config.menu_placement())

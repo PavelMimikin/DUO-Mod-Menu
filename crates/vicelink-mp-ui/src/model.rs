@@ -1234,6 +1234,7 @@ pub enum UiAction {
 pub struct Menu {
     pub zoom:u8,
     pub compact:bool,
+    pub nav_labels:[String;6],
     pub open: bool,
     pub placement: MenuPlacement,
     pub pages: Vec<MenuPage>,
@@ -1256,6 +1257,7 @@ impl Menu {
             .unwrap_or_else(|| "root".into());
         Self {
             zoom:100,compact:false,
+            nav_labels:["↑","↓","←","→","Enter","Backspace"].map(str::to_owned),
             open: false,
             placement: MenuPlacement::default(),
             pages,

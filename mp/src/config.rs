@@ -935,6 +935,7 @@ pub fn parse_vk(raw: &str) -> Option<u32> {
 }
 
 pub fn vk_display_name(vk: u32) -> String {
+    if (0x100..=0x1FE).contains(&vk) { return format!("Ctrl+{}",vk_display_name(vk&0xff)); }
     if (0x70..=0x87).contains(&vk) {
         return format!("F{}", vk - 0x70 + 1);
     }
@@ -945,6 +946,9 @@ pub fn vk_display_name(vk: u32) -> String {
         return format!("Num{}", vk - 0x60);
     }
     match vk {
+        0x08 => "Backspace".into(),
+        0x0D => "Enter".into(),
+        0x25 => "←".into(), 0x26 => "↑".into(), 0x27 => "→".into(), 0x28 => "↓".into(),
         0x09 => "Tab".into(),
         0x13 => "Pause".into(),
         0x20 => "Space".into(),
