@@ -1226,6 +1226,12 @@ impl MpMenuController {
                     self.sync_players_page();
                 }
             }
+            UiAction::Triggered(id) if id.starts_with("garage_cat:") => {
+                if let Ok(cat)=id[11..].parse::<u8>(){if cat<(rd::GROUPS.len() as u8){
+                    self.garage_search("",Some(cat));self.ui.with_menu_mut(|m|{m.push_page("garage_catalog");});
+                }}
+            }
+            UiAction::Triggered(id) if id.starts_with("garage_car:") => self.garage_select(&id[11..],fx),
             UiAction::Triggered(id) => match id.as_str() {
                 "account_sign_in" => fx.account_action = Some(AccountAction::SignIn),
                 "account_cancel" => fx.account_action = Some(AccountAction::Cancel),
@@ -1370,6 +1376,7 @@ impl MpMenuController {
             }
             UiAction::TextSubmitted { id, value } => match id.as_str() {
                 "duo_search_query" => self.update_duo_search(&value),
+                "garage_query"=>self.garage_search(&value,None),
                 "settings_password" => {
                     let clean = crate::config::sanitize_password(&value);
                     self.set_text_field("host_settings", "settings_password", &clean);
@@ -2660,6 +2667,7 @@ fn build_mp_menu(
         root,
         search,
         MenuPage::new("duo_deck","Command Deck",vec![MenuItem::label("deck_load","Быстрый доступ","")]).with_wide(true).with_max_visible_rows(12),
+        garage_catalog_page(),garage_categories_page(),garage_options_page(&config.duo),
         profile_controls,duo_solo(),duo_cheats(&config.duo),duo_health(),duo_team(),duo_signals(config),duo_storage(&config.duo),duo_service(),interface,duo_garage(&config.duo),duo_routes(&config.duo),duo_meter_style(&config.duo),duo_page(),duo_speed_page(&config.duo),duo_world_page(&config.duo),duo_time_page(&config.duo),duo_sky_page(&config.duo),duo_city_page(&config.duo),duo_story_page(&config.duo),duo_hero_page(config),
         profile,
         account,

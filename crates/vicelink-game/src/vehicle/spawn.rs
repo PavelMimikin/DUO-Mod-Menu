@@ -488,7 +488,7 @@ pub fn request_garage_car(gt:&GameThread,base:u64,rvas:&RvaTable,model:u64,pos:[
 }
 /// Check the model before handing a completed local car to the game. Do not retain
 /// a mission vehicle and do not give it the invulnerability of a network copy.
-pub fn take_garage_result(gt:&GameThread,base:u64,rvas:&RvaTable,expected:Option<(u32,u64)>)->Option<bool>{
+pub fn take_garage_entity(gt:&GameThread,base:u64,rvas:&RvaTable,expected:Option<(u32,u64)>)->Option<Option<u64>>{
     let mut list=GARAGE_DONE.lock().unwrap_or_else(|e|e.into_inner());
     if list.is_empty(){return None}
     let jobs=core::mem::take(&mut *list);drop(list);
@@ -501,10 +501,14 @@ pub fn take_garage_result(gt:&GameThread,base:u64,rvas:&RvaTable,expected:Option
                 unlock_vehicle_copy_safe(gt,base,rvas,None,car);
                 let _=write_entity_pop(car,None,rvas,POPTYPE_RANDOM_WANDER);
             }
-            answer=Some(valid);
+            answer=Some(valid.then_some(car));
         }
     }
     answer
+}
+/// Compatibility wrapper for clients that only need success/failure.
+pub fn take_garage_result(gt:&GameThread,base:u64,rvas:&RvaTable,expected:Option<(u32,u64)>)->Option<bool>{
+    take_garage_entity(gt,base,rvas,expected).map(|r|r.is_some())
 }
 
 #[cfg(test)]

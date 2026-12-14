@@ -114,7 +114,11 @@ fn duo_garage(d: &ds::Settings) -> MenuPage {
         "Транспорт",
         vec![
             MenuItem::label("d_vehicle_result", "Статус", "Выберите машину"),
-            MenuItem::label("sec_car_list", "Каталог   ·   194 модели", ""),
+            MenuItem::label("sec_car_list", "Поиск и категории", ""),
+            MenuItem::submenu("garage_search","Поиск всех машин","garage_catalog").with_detail("Название или ключ модели 0x…"),
+            MenuItem::submenu("garage_categories","Категории транспорта","garage_categories").with_detail("Выберите машину в списке"),
+            MenuItem::submenu("garage_opts","Параметры спавна","garage_options"),
+            MenuItem::label("sec_car_selected","Выбранный транспорт",""),
             opts_duo("d_class", "Категория", d.car_category, &rd::GROUPS),
             MenuItem::choice(
                 "d_model",
@@ -131,7 +135,7 @@ fn duo_garage(d: &ds::Settings) -> MenuPage {
             flag_duo("d_showcase", "Разрешить 3D-просмотр", d.showcase),
             MenuItem::action("d_preview_once", "Показать / скрыть модель")
                 .with_detail("Одиночная игра · Enter · временная модель в мире"),
-            MenuItem::action("d_spawn", "Создать транспорт впереди"),
+            MenuItem::action("d_spawn", "Создать выбранный транспорт"),
             MenuItem::action("d_star", "Сделать модель избранной"),
             MenuItem::action("d_fav", "Вызвать избранную").with_enabled(d.favorite.is_some()),
             MenuItem::submenu("d_service", "Обслуживание машины", "duo_service"),
@@ -140,6 +144,53 @@ fn duo_garage(d: &ds::Settings) -> MenuPage {
     )
     .with_wide(true)
     .with_max_visible_rows(12)
+}
+fn garage_catalog_page()->MenuPage {
+    MenuPage::new("garage_catalog","Поиск транспорта",vec![
+        MenuItem::text_input("garage_query","Найти машину",TextInputField::new("Например Banshee",64)),
+        MenuItem::label("garage_hint","Введите название и нажмите Enter",""),
+    ]).with_wide(true).with_max_visible_rows(12)
+}
+fn garage_categories_page()->MenuPage{
+    let rows=rd::GROUPS.iter().enumerate().map(|(i,name)|MenuItem::action(format!("garage_cat:{i}"),*name)
+        .with_detail(format!("{} моделей",rd::cars(i as u8).len()))).collect();
+    MenuPage::new("garage_categories","Категории транспорта",rows).with_wide(true)
+}
+fn garage_options_page(d:&ds::Settings)->MenuPage{
+    MenuPage::new("garage_options","Параметры спавна",vec![
+        opts_duo("d_spawn_place","Место появления",d.spawn_place,&["Впереди","Сбоку"]),
+        flag_duo("d_spawn_inside","Сразу за руль (сюжет)",d.spawn_inside),
+        flag_duo("d_spawn_replace","Удалять предыдущие (сюжет)",d.spawn_replace),
+        MenuItem::choice("d_spawn_limit","Лимит созданных (сюжет)",(2..=20).map(|v|v.to_string()).collect(),d.spawn_limit.clamp(2,20) as usize-2),
+        MenuItem::action("d_spawn_delete_last","Удалить последнюю созданную"),
+        MenuItem::action("d_spawn_delete_all","Удалить все созданные"),
+        MenuItem::label("garage_safe","Защита","Занятые машины не удаляются; только сюжет"),
+    ]).with_wide(true)
+}
+impl MpMenuController{
+    fn garage_search(&mut self,query:&str,cat:Option<u8>){
+        let mut rows=vec![MenuItem::text_input("garage_query","Поиск по всему каталогу",
+            TextInputField::new("Название / 0x…",64).with_value(query))];
+        for (c,n,name,key) in rd::search_cars(query,cat){
+            rows.push(MenuItem::action(format!("garage_car:{c}:{n}"),name)
+                .with_detail(format!("{} · 0x{key:016X}",rd::GROUPS[c as usize])));
+        }
+        if rows.len()==1{rows.push(MenuItem::label("garage_none","Модели не найдены",""));}
+        self.ui.with_menu_mut(|m|if let Some(p)=m.page_mut("garage_catalog"){
+            p.title=cat.map(|c|rd::GROUPS[c as usize].to_owned()).unwrap_or_else(||"Поиск транспорта".into());
+            p.items=rows;p.selected=if p.items.get(1).is_some_and(MenuItem::is_selectable){1}else{0};p.scroll_offset=0;p.sync_scroll();
+        });
+    }
+    fn garage_select(&mut self,id:&str,fx:&mut MenuSideEffects){
+        let Some((c,n))=id.split_once(':').and_then(|(c,n)|Some((c.parse::<u8>().ok()?,n.parse::<u8>().ok()?)))else{return;};
+        if rd::key(c,n).is_none(){return;}
+        self.duo_setting("d_class",c as usize,fx);
+        self.duo_setting("d_model",n as usize,fx);
+        self.ui.with_menu_mut(|m|if let Some(p)=m.page_mut("duo_garage"){
+            for i in &mut p.items {if i.id=="d_class"{set_duo_value(i,c);}else if i.id=="d_model"{set_duo_value(i,n);}}
+        });
+        self.road_action("d_spawn",fx);
+    }
 }
 fn duo_service() -> MenuPage {
     MenuPage::new(
@@ -286,12 +337,15 @@ impl MpMenuController {
         use rd::Action::*;
         let d = &mut self.config.duo;
         let slot = d.spot as usize;
+        let spawn_opts=rd::SpawnOptions{place:d.spawn_place,inside:d.spawn_inside,replace:d.spawn_replace,limit:d.spawn_limit};
         let op = match id {
             "d_pin" => Some(Pin),
             "d_undo" => Some(Undo),
             "d_to_spot" => d.places[slot].map(Spot),
-            "d_spawn" => rd::key(d.car_category, d.car_model).map(|k| Spawn(k, d.distance)),
-            "d_fav" => d.favorite.map(|k| Spawn(k, d.distance)),
+            "d_spawn" => rd::key(d.car_category, d.car_model).map(|k| SpawnConfigured(k,d.distance,spawn_opts)),
+            "d_fav" => d.favorite.map(|k| SpawnConfigured(k,d.distance,spawn_opts)),
+            "d_spawn_delete_last"=>Some(DeleteSpawned(false)),
+            "d_spawn_delete_all"=>Some(DeleteSpawned(true)),
             "d_repair" => Some(Repair),
             "d_fill" => Some(Refuel),
             "d_bottle" => Some(Nitro),

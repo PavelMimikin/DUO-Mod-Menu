@@ -680,6 +680,10 @@ impl MpMenuController {
             "d_radar_key" => d.radar_key = on,
             "d_slot" => d.spot = v.min(4),
             "d_distance" => d.distance = v.min(2),
+            "d_spawn_place"=>d.spawn_place=v.min(1),
+            "d_spawn_inside"=>d.spawn_inside=on,
+            "d_spawn_replace"=>d.spawn_replace=on,
+            "d_spawn_limit"=>d.spawn_limit=v.min(18)+2,
             "d_class" => {
                 d.car_category = v.min(8);
                 d.car_model = 0;
@@ -840,7 +844,7 @@ impl MpMenuController {
                 fx.save_config = true;
             }
             "d_pin" | "d_undo" | "d_to_spot" | "d_spawn" | "d_fav" | "d_repair" | "d_fill"
-            | "d_bottle" | "d_stop" | "d_flip" | "d_star" | "d_save_spot" => {
+            | "d_bottle" | "d_stop" | "d_flip" | "d_star" | "d_save_spot" | "d_spawn_delete_last" | "d_spawn_delete_all" => {
                 self.road_action(id, fx)
             }
             "d_standard" | "d_city" => self.duo_setting(id, 0, fx),

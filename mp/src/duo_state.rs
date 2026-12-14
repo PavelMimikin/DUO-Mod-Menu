@@ -38,6 +38,10 @@ pub struct Settings {
     pub car_category: u8,
     pub car_model: u8,
     pub distance: u8,
+    pub spawn_place:u8,
+    pub spawn_inside:bool,
+    pub spawn_replace:bool,
+    pub spawn_limit:u8,
     pub spot: u8,
     pub places: [Option<[i32; 3]>; 5],
     pub hotnav: bool,
@@ -89,6 +93,10 @@ impl Default for Settings {
             car_category: 0,
             car_model: 0,
             distance: 1,
+            spawn_place:0,
+            spawn_inside:false,
+            spawn_replace:false,
+            spawn_limit:10,
             spot: 0,
             places: [None; 5],
             hotnav: false,
@@ -146,6 +154,8 @@ impl Settings {
         d.spot = d.spot.min(4);
         d.car_category = d.car_category.min(8);
         d.distance = d.distance.min(2);
+        d.spawn_place=d.spawn_place.min(1);
+        d.spawn_limit=d.spawn_limit.clamp(2,20);
         if crate::road::key(d.car_category, d.car_model).is_none() {
             d.car_model = 0
         }

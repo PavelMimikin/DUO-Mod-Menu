@@ -18,7 +18,7 @@ use vicelink_game::{
     rva::RvaTable,
     vehicle::{
         read_vehicle_seats,
-        spawn::{request_garage_car, take_garage_result},
+        spawn::{request_garage_car,take_garage_entity,preview_key,destroy_vehicle_checked,DestroyVerdict,warp_ped_into_vehicle_seat_raw},
     },
 };
 use vicelink_mp_ui::model::CarInfo;
@@ -467,7 +467,8 @@ pub(crate) struct Driver {
     last: Option<Instant>,
     undo: Option<[f32; 3]>,
     jump: Option<Jump>,
-    pending: Option<(u32, u64, Instant)>,
+    pending: Option<(u32, u64, Instant,road::SpawnOptions,u64)>,
+    spawned:Vec<(u64,(u32,u64))>,
     last_spawn: Option<Instant>,
     radar_active: bool,
     solo: bool,
@@ -483,6 +484,21 @@ impl Driver {
             line,
             now,
         )
+    }
+    fn prune_spawned(&mut self,w:&World){
+        self.spawned.retain(|(raw,key)|preview_key(*raw,w.r)==Some(*key));
+    }
+    fn remove_spawned(&mut self,w:&World,index:usize)->bool{
+        let Some(&(raw,key))=self.spawned.get(index)else{return false;};
+        if preview_key(raw,w.r)!=Some(key){self.spawned.remove(index);return true;}
+        if w.get(w.r.current_vehicle)==Some(raw){return false;}
+        let seats=read_vehicle_seats(w.g,w.base,w.r,None,None,raw);
+        if seats.max_seats==0||seats.driver.is_some()||seats.occupants.iter().any(Option::is_some){return false;}
+        if preview_key(raw,w.r)!=Some(key){return false;}
+        match destroy_vehicle_checked(w.g,w.base,w.r,None,raw,w.get(w.r.current_vehicle)){
+            DestroyVerdict::Removed|DestroyVerdict::Gone|DestroyVerdict::AlreadyRemoving=>{self.spawned.remove(index);true},
+            _=>false,
+        }
     }
     fn act(&mut self, w: &World<'_>, a: Action, now: Instant) -> Result22<Option<&'static str>> {
         let p = w.player().ok_or(WAIT)?;
@@ -550,7 +566,21 @@ impl Driver {
                 self.jump = Some(Jump::new(w, v, pos, exact, now)?);
                 road::say("Загрузка места…");
             }
-            Action::Spawn(k, d) => {
+            Action::DeleteSpawned(all)=>{
+                if !self.solo{return Err("Удаление доступно только в сюжете");}
+                self.prune_spawned(w);
+                let mut removed=false;
+                if all{for i in (0..self.spawned.len()).rev(){removed|=self.remove_spawned(w,i);}}
+                else if let Some(i)=self.spawned.len().checked_sub(1){removed=self.remove_spawned(w,i);}
+                return if removed{Ok(Some("Удаление транспорта запрошено"))}else{Err("Нет свободного созданного транспорта")};
+            }
+            Action::Spawn(k,d)|Action::SpawnConfigured(k,d,_) => {
+                let mut opts=match a{Action::SpawnConfigured(_,_,o)=>o,_=>road::SpawnOptions::default()};
+                if !self.solo{opts.inside=false;opts.replace=false;}
+                self.prune_spawned(w);
+                if self.solo && self.spawned.len()>=opts.limit.clamp(2,20) as usize && !self.remove_spawned(w,0){
+                    return Err("Лимит: освободите ранее созданную машину");
+                }
                 if !road::known(k) {
                     return Err("Выберите модель");
                 }
@@ -560,15 +590,14 @@ impl Driver {
                 {
                     return Err("Подождите три секунды");
                 }
-                let mut loc = road::spawn_at(v.mat.pos, v.mat.forward, d).ok_or(WAIT)?;
-                let ground = w
-                    .floor(loc)
-                    .filter(|z| (*z - loc[2]).abs() <= 4.)
-                    .ok_or("Выберите ровное открытое место")?;
-                loc[2] = ground + 0.65;
+                let loc=road::spawn_candidates(v.mat.pos,v.mat.forward,d,opts.place).into_iter().find_map(|mut loc|{
+                    let ground=w.floor(loc).filter(|z|(*z-loc[2]).abs()<=4.)?;
+                    if self.spawned.iter().any(|(raw,_)|w.target(*raw,true).is_some_and(|t|(t.mat.pos[0]-loc[0]).hypot(t.mat.pos[1]-loc[1])<6.0)){return None;}
+                    loc[2]=ground+0.65;Some(loc)
+                }).ok_or("Выберите ровное открытое место")?;
                 let id = request_garage_car(w.g, w.base, w.r, k, loc, v.mat.heading_rad())
                     .ok_or("Игра отклонила модель")?;
-                self.pending = Some((id, k, now));
+                self.pending = Some((id,k,now,opts,p.raw));
                 self.last_spawn = Some(now);
                 road::say("Загрузка транспорта…");
             }
@@ -668,19 +697,30 @@ impl Driver {
             }
             return;
         }
-        let result = take_garage_result(g, base, r, self.pending.map(|(i, k, _)| (i, k)));
-        if let Some((_, _, at)) = self.pending {
-            if let Some(ok) = result {
-                self.pending = None;
-                self.finish(
-                    if ok {
-                        "Транспорт создан"
-                    } else {
-                        "Модель не загрузилась"
-                    },
-                    ok,
-                    now,
-                );
+        let result=take_garage_entity(g,base,r,self.pending.map(|(i,k,_,_,_)|(i,k)));
+        if let Some((_,_,at,opts,original_ped))=self.pending{
+            if let Some(entity)=result{
+                self.pending=None;
+                let mut message="Модель не загрузилась";
+                if let Some(raw)=entity{
+                    message="Транспорт создан";
+                    if allowed && self.solo && !w.busy(){
+                        if let Some(key)=preview_key(raw,r){
+                            if opts.inside{
+                                let p=w.player().filter(|p|p.raw==original_ped&&w.alive(*p));
+                                let seats=read_vehicle_seats(g,base,r,None,None,raw);
+                                if let Some(p)=p && seats.max_seats>0 && seats.driver.is_none(){
+                                    if warp_ped_into_vehicle_seat_raw(g,base,r,None,p.raw,raw,seats.driver_seat_raw as i32){
+                                        message="Транспорт создан; посадка запрошена";
+                                    }
+                                }
+                            }
+                            if opts.replace{for i in (0..self.spawned.len()).rev(){let _=self.remove_spawned(&w,i);}}
+                            self.spawned.push((raw,key));
+                        }
+                    }
+                }
+                self.finish(message,entity.is_some(),now);
             } else if now.saturating_duration_since(at) > Duration::from_secs(12) {
                 self.pending = None;
                 self.finish("Нет ответа от игры", false, now);
@@ -688,6 +728,7 @@ impl Driver {
         }
         if self.was_allowed && !allowed && self.pending.is_none() {
             self.undo = None;
+            self.spawned.clear();
             road::reset();
         }
         self.was_allowed = allowed;

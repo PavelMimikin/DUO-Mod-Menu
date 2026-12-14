@@ -46,6 +46,37 @@ pub fn key(cat: u8, n: u8) -> Option<u64> {
 pub fn name(k: u64) -> Option<&'static str> {
     VEHICLES.iter().find(|v| v.2 == k).map(|v| v.1)
 }
+/// Search the validated catalogue by display name, category or exact hexadecimal key.
+pub fn search_cars(query:&str, category:Option<u8>)->Vec<(u8,u8,&'static str,u64)>{
+    let q=query.trim().to_lowercase();
+    let mut result=Vec::new();
+    for cat in 0..GROUPS.len() as u8 {
+        if category.is_some_and(|c|c!=cat){continue;}
+        for (idx,v) in VEHICLES.iter().filter(|v|v.0==cat).enumerate(){
+            if q.is_empty() || v.1.to_lowercase().contains(&q) || GROUPS[cat as usize].to_lowercase().contains(&q)
+                || format!("0x{:016x}",v.2)==q {
+                result.push((cat,idx as u8,v.1,v.2));
+            }
+        }
+    }
+    result.sort_by_key(|v|(!v.2.to_lowercase().starts_with(&q),v.2.to_lowercase()));
+    result
+}
+pub fn spawn_candidates(p:[f32;3],f:[f32;3],distance:u8,placement:u8)->Vec<[f32;3]> {
+    let l=f[0].hypot(f[1]);
+    if !valid(p)||!l.is_finite()||l<0.7{return Vec::new();}
+    let (x,y)=(f[0]/l,f[1]/l);
+    let d=[7.,10.,14.][distance.min(2) as usize];
+    let dirs=if placement==1 {[(0.,1.),(0.,-1.),(1.,0.),(1.,1.),(1.,-1.),(-1.,0.)]}
+      else {[(1.,0.),(1.,1.),(1.,-1.),(0.,1.),(0.,-1.),(-1.,0.)]};
+    dirs.into_iter().map(|(a,b)|[p[0]+d*(a*x-b*y),p[1]+d*(a*y+b*x),p[2]])
+        .filter(|q|valid(*q)).collect()
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct SpawnOptions {pub place:u8,pub inside:bool,pub replace:bool,pub limit:u8}
+impl Default for SpawnOptions {
+    fn default()->Self {Self{place:0,inside:false,replace:false,limit:10}}
+}
 pub fn known(key: u64) -> bool {
     VEHICLES.iter().any(|v| v.2 == key)
 }
@@ -104,6 +135,8 @@ pub enum Action {
     Undo,
     Spot([i32; 3]),
     Spawn(u64, u8),
+    SpawnConfigured(u64,u8,SpawnOptions),
+    DeleteSpawned(bool),
     Repair,
     Refuel,
     Nitro,
