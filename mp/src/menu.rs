@@ -559,7 +559,7 @@ impl MpMenuController {
         let query = value.to_lowercase();
         let mut rows = vec![MenuItem::text_input("duo_search_query", "Поиск",
             TextInputField::new("Введите название функции", 64).with_value(value))];
-        let destinations = ["duo", "host", "join", "duo_team", "duo_signals", "duo_bot",
+        let destinations = ["duo", "host", "join", "duo_team", "duo_signals",
             "duo_hero", "duo_story", "duo_world", "duo_time", "duo_sky", "duo_city",
             "host_settings", "duel_settings", "duo_extras", "duo_solo", "duo_cheats", "duo_health",
             "duo_garage", "duo_service", "duo_routes", "duo_interface", "duo_speed", "duo_style",
@@ -1914,14 +1914,13 @@ impl MpMenuController {
 
     fn sync_host_page(&mut self) {
         let active = self.host.active;
-        let can_copy = active && self.config.duo.mode!=2 && self.host.share_link.is_some();
+        let can_copy = active && self.host.share_link.is_some();
         let status = self.host.status_line.clone();
         let note = self
             .host_copy_feedback
             .clone()
             .unwrap_or_else(|| self.host.note_line.clone());
         let browser_line = active.then(|| self.host.browser_line.clone()).flatten();
-        let note=if active && self.config.duo.mode==2{"Локальная проверка с ботом".to_owned()}else{note};
 
         self.ui.with_menu_mut(|m| {
             if let Some(page) = m.page_mut("host") {
@@ -2300,7 +2299,7 @@ fn build_mp_menu(
             "d_mode"|"duo_launch"=>i.enabled=!host_status.active,
             "host_status"=>duo_label(i,&host_status.status_line),
             "host_note"=>duo_label(i,&host_status.note_line),
-            "host_copy_link"=>i.enabled=host_status.active&&host_status.share_link.is_some()&&config.duo.mode!=2,
+            "host_copy_link"=>i.enabled=host_status.active&&host_status.share_link.is_some(),
             "host_stop"=>i.enabled=host_status.active,
             _=>{}
         }
@@ -2594,7 +2593,7 @@ fn build_mp_menu(
     Menu::new(vec![
         root,
         search,
-        profile_controls,duo_solo(),duo_cheats(&config.duo),duo_health(),duo_team(),duo_bot(&config.duo),duo_signals(config),duo_storage(&config.duo),duo_service(),interface,duo_garage(&config.duo),duo_routes(&config.duo),duo_meter_style(&config.duo),duo_page(),duo_speed_page(&config.duo),duo_world_page(&config.duo),duo_time_page(&config.duo),duo_sky_page(&config.duo),duo_city_page(&config.duo),duo_story_page(&config.duo),duo_hero_page(config),
+        profile_controls,duo_solo(),duo_cheats(&config.duo),duo_health(),duo_team(),duo_signals(config),duo_storage(&config.duo),duo_service(),interface,duo_garage(&config.duo),duo_routes(&config.duo),duo_meter_style(&config.duo),duo_page(),duo_speed_page(&config.duo),duo_world_page(&config.duo),duo_time_page(&config.duo),duo_sky_page(&config.duo),duo_city_page(&config.duo),duo_story_page(&config.duo),duo_hero_page(config),
         profile,
         account,
         character,

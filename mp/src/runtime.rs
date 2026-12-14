@@ -550,7 +550,6 @@ fn run_ui_input_loop(
 
     let mut host_mgr = HostManager::new();
     let prefs_path=paths.data_dir.join("DUO.ini");
-    let mut training=crate::training::Training::default();
     let mut active_net: Option<NetClient> = None;
     let mut host_error: Option<String> = None;
     let (browser_tx, browser_rx) =
@@ -977,7 +976,6 @@ fn run_ui_input_loop(
 
         // Handle Host / Join / Leave / Copy Link actions requested from the menu.
         if let Some(action) = fx.session_action {
-            if matches!(action,MenuSessionAction::StartHosting|MenuSessionAction::StopHosting|MenuSessionAction::Leave|MenuSessionAction::Join(_)){training.reset();}
             match action {
                 MenuSessionAction::StartHosting => {
                     host_error = None;
@@ -1190,8 +1188,6 @@ fn run_ui_input_loop(
             host_mgr.status_snapshot(ctrl.config.use_tunnel)
         };
         ctrl.sync_session(&ui_snap.session, &host_snap, ui_snap.hud_notice.as_deref());
-        let local=ctrl.config.duo.mode==2 && ui_snap.session.is_hosting && ui_snap.session.is_connected() && host_mgr.is_hosting();
-        training.tick(if local{host_mgr.bound_port()}else{None},&ctrl.config.server_password,ui_snap.session.local_player_id,&ctrl.config.duo,now);
 
         // Refresh About page live fields at ~2 Hz while the menu is open.
         if ctrl.ui.menu.is_open() && now.duration_since(last_about_refresh) >= Duration::from_millis(500) {
@@ -1222,7 +1218,6 @@ fn run_ui_input_loop(
         net.leave();
     }
     bridge.clear_connection();
-    training.reset();
     host_mgr.stop();
 
     // Clear suppression and overlay on clean shutdown.

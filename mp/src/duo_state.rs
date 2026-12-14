@@ -131,7 +131,7 @@ impl Settings {
         d.hour = d.hour.min(23);
         d.minute_slot = d.minute_slot.min(11);
         d.weather_index = d.weather_index.min(150);
-        d.mode = d.mode.min(2);
+        d.mode = d.mode.min(1); // migrate the retired training mode to free roam
         d.follow = d.follow.min(2);
         d.near = d.near.min(2);
         d.gap = d.gap.min(2);

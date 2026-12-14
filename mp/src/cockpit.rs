@@ -20,7 +20,7 @@ fn duo_interface(d: &ds::Settings) -> MenuPage {
                 rd::ZOOMS.iter().map(|n| format!("{n}%")).collect(),
                 d.zoom as usize,
             ),
-            MenuItem::label("d_scale_keys", "Быстрые клавиши", "PgUp / PgDn   ·   + / -"),
+            MenuItem::label("d_scale_keys", "Быстрые клавиши", "См. Настройки / Управление"),
             MenuItem::action("d_zoom_reset", "Восстановить 100%   ·   Ctrl+0"),
             flag_duo("d_compact", "Компактные строки", d.compact),
             MenuItem::label("sec_radar", "Мини-карта", ""),

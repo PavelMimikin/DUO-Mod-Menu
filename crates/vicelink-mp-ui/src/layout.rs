@@ -223,9 +223,9 @@ pub fn build_layout(
         let font_px = (14.0 * scale).round();
         let line_h = (20.0 * scale).round();
         let gap = (16.0 * scale).round();
-        let chat_min_w = (260.0 * scale).round();
-        let chat_h = (state.hud.chat.len() as f32 * line_h).max(line_h);
-        let (x, mut y) = match out.menu_panel {
+        let chat_min_w = (290.0 * scale).round();
+        let chat_h = (state.hud.chat.len() as f32 * line_h).max(line_h) + 32.0 * scale;
+        let (mut x, mut y) = match out.menu_panel {
             Some(p) => {
                 let right_x = p.x + p.w + gap;
                 if right_x + chat_min_w <= vw - gap {
@@ -240,7 +240,15 @@ pub fn build_layout(
             }
             None => (gap, (vh * 0.30).round()),
         };
-        let max_line_w = (vw - x - gap).max(80.0);
+        let panel_w = (390.0 * scale).min((vw - x - gap).max(80.0));
+        y = y.min((vh - chat_h - gap).max(gap));
+        builder.push_round_rect(x, y, panel_w, chat_h, 8.0 * scale, Rgba::new(19, 20, 32, 215));
+        builder.push_outline(x,y,panel_w,chat_h,8.0*scale,scale.max(1.0),Rgba::new(255,255,255,36));
+        builder.push_text(x+10.0*scale,y+6.0*scale,12.0*scale,"КОМАНДНЫЙ ЧАТ",t::ACCENT,false);
+        builder.push_rect(x+10.0*scale,y+25.0*scale,(panel_w-20.0*scale).max(1.0),1.0,t::DIVIDER);
+        x += 10.0 * scale;
+        y += 30.0 * scale;
+        let max_line_w = (panel_w - 20.0 * scale).max(40.0);
         for line in &state.hud.chat {
             let fitted = atlas.truncate_to_width(font_px, line, max_line_w);
             // "Name: message": the name gets its own stable color, the message stays white.
@@ -627,11 +635,11 @@ fn layout_menu_page_revamp(b: &mut QuadBuilder<'_>, menu: &Menu, page: &MenuPage
     }
 
     let safe_margin = (24.0 * scale).round();
-    let base_w = if menu.page("duo_world").is_some() { 680.0 } else if page.wide { 560.0 } else { 440.0 };
+    let base_w = if page.id == "root" && menu.page("duo_world").is_some() { 380.0 } else if menu.page("duo_world").is_some() { 590.0 } else if page.wide { 560.0 } else { 440.0 };
     let panel_w = (base_w * scale).round().min((vw - safe_margin * 2.0).max(220.0));
 
     let pad_x = (20.0 * scale).round();
-    let row_h = (if menu.page("duo_world").is_some() { if menu.compact { 38.0 } else { 50.0 } } else { 40.0 } * scale).round();
+    let row_h = (if menu.page("duo_world").is_some() { if page.id == "root" { 48.0 } else if menu.compact { 38.0 } else { 48.0 } } else { 40.0 } * scale).round();
     let input_row_h = (66.0 * scale).round();
     let footer_h = (46.0 * scale).round();
     let header_h = (66.0 * scale).round();

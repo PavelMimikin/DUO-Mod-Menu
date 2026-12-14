@@ -497,7 +497,25 @@ impl Driver {
                 }
                 q
             } else {
-                p.mat.pos
+                // A team ping is a world-space target, not the sender's pelvis.
+                let cam = vicelink_game::camera::read_camera_frame(w.base, w.r)
+                    .ok_or("Камера ещё не готова")?;
+                let f = cam.forward;
+                let norm = (f[0]*f[0] + f[1]*f[1] + f[2]*f[2]).sqrt();
+                if !norm.is_finite() || norm < 0.1 {
+                    return Err("Направление прицела недоступно");
+                }
+                let f = f.map(|n| n/norm);
+                let ignore = if w.aboard(p) {
+                    w.get(w.r.current_vehicle).unwrap_or(p.raw)
+                } else { p.raw };
+                // Only invoke the trace if the active profile explicitly contains both natives.
+                let hit = if w.r.get("native.start_expensive_synchronous_shape_test_los_probe").is_some()
+                    && w.r.get("native.get_shape_test_result").is_some() {
+                    crate::sync::markers::camera_ray_hit(w.g,w.base,w.r,cam.pos,f,p.mat.pos,ignore,120.0)
+                        .map(|(pos,_)| pos)
+                } else { None };
+                hit.unwrap_or_else(|| core::array::from_fn(|i| cam.pos[i]+f[i]*50.0))
             };
             let [x, y, z] = road::encode(pos).ok_or("Недоступная точка")?;
             if !crate::coop::duo_command(format!("/duoping {x},{y},{z}")) {

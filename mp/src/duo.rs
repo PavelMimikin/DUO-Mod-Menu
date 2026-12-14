@@ -12,7 +12,7 @@ fn duo_home() -> MenuPage {
         "root",
         "Главное меню",
         vec![
-            group("host", "Онлайн", "duo", "Создать игру, подключиться, напарник и метки"),
+            group("host", "Онлайн", "duo", "Сюжет, свободная игра, друзья и метки"),
             group("profile", "Обычная игра", "duo_solo", "Читы, здоровье и броня"),
             group("garage", "Транспорт", "duo_garage", "Каталог, предпросмотр, избранное и ремонт"),
             group("routes", "Телепорт", "duo_routes", "Точка на карте, сохранённые места и возврат"),
@@ -21,15 +21,14 @@ fn duo_home() -> MenuPage {
             group("search", "Поиск по меню", "duo_search", "Найдите нужную функцию по названию"),
         ],
     )
-    .with_wide(true)
-    .with_max_visible_rows(10)
+    .with_max_visible_rows(8)
 }
 fn duo_connection_tiles(root: &mut MenuPage, connected: bool) {
     if let Some(i) = root.items.iter_mut().find(|i| i.id == "host") {
         i.detail = if connected {
             "В игре • игроки, общие метки и настройки сессии"
         } else {
-            "Создать игру, подключиться, напарник и метки"
+            "Создать игру, подключиться, чат и метки"
         }
         .to_owned();
     }
@@ -40,11 +39,10 @@ fn duo_page() -> MenuPage {
         "Онлайн",
         vec![
             MenuItem::label("duo_result", "Статус", "Нет подключения"),
-            MenuItem::submenu("duo_host", "Создать игру", "host").with_detail("Сюжет, свободная игра или тест с ботом"),
+            MenuItem::submenu("duo_host", "Создать игру", "host").with_detail("Сюжет вдвоём или свободная игра"),
             MenuItem::submenu("duo_join", "Подключиться к другу", "join").with_detail("Ссылка, адрес и пароль"),
             MenuItem::submenu("duo_group", "Игроки и общение", "duo_team").with_detail("Участники, чат, друзья"),
             MenuItem::submenu("duo_ping", "Ники и метки", "duo_signals").with_detail("Отображение игроков, общая точка и звук"),
-            MenuItem::submenu("duo_tools", "Тестовый напарник", "duo_bot").with_detail("Поведение и команды бота"),
             MenuItem::submenu("duo_hero_page", "Сетевой персонаж", "duo_hero"),
             MenuItem::submenu("duo_story_page", "Миссии и готовность", "duo_story"),
             MenuItem::submenu("duo_weather_page", "Общий мир", "duo_world"),
@@ -65,7 +63,7 @@ fn duo_create(d: &ds::Settings) -> MenuPage {
                 "d_mode",
                 "Режим",
                 d.mode,
-                &["Сюжет вдвоём", "Свободная игра", "Тест с ботом"],
+                &["Сюжет вдвоём", "Свободная игра"],
             ),
             MenuItem::label("d_mode_help", "Как играем", mode_help(d.mode)),
             MenuItem::action("duo_launch", "Создать закрытую игру"),
@@ -80,7 +78,6 @@ fn duo_create(d: &ds::Settings) -> MenuPage {
 fn mode_help(mode: u8) -> &'static str {
     match mode {
         1 => "Без ожидания сцен и голосований",
-        2 => "Второе место займёт бот",
         _ => "Сцены и решения вместе",
     }
 }
@@ -90,8 +87,8 @@ fn duo_solo() -> MenuPage {
         "Обычная игра",
         vec![
             MenuItem::label("solo_hint", "Доступ", "Вне сетевой сессии"),
-            MenuItem::submenu("d_boosts", "Читы", "duo_cheats"),
-            MenuItem::submenu("d_restore", "Здоровье и броня", "duo_health"),
+            MenuItem::submenu("d_boosts", "Читы", "duo_cheats").with_detail("Защита персонажа и транспорта"),
+            MenuItem::submenu("d_restore", "Здоровье и броня", "duo_health").with_detail("Мгновенное восстановление"),
             MenuItem::label("solo_note", "Совет", "Включите нужные эффекты в игре"),
             MenuItem::label("solo_note2", "Онлайн", "Личные эффекты отключаются"),
         ],
@@ -150,8 +147,8 @@ fn duo_signals(c: &MpConfig) -> MenuPage {
             flag_duo("d_marks", "Ник над персонажем", c.nameplates),
             flag_duo("d_radar", "Игрок на карте", c.player_blips),
             MenuItem::label("sec_mark", "Общая метка", ""),
-            MenuItem::action("d_ping", "Отметить моё место   ·   Ctrl+P"),
-            MenuItem::action("d_ping_map", "Отправить точку с карты"),
+            MenuItem::action("d_ping", "Метка по направлению прицела"),
+            MenuItem::action("d_ping_map", "Отправить точку с карты").with_detail("Отдельно от метки по прицелу"),
             MenuItem::action("d_unping", "Убрать мою метку"),
             flag_duo("d_pings", "Видеть метки команды", d.pings),
             flag_duo("d_chime", "Короткий звук", d.chime),
@@ -166,28 +163,6 @@ fn duo_signals(c: &MpConfig) -> MenuPage {
     )
     .with_wide(true)
     .with_max_visible_rows(11)
-}
-fn duo_bot(d: &ds::Settings) -> MenuPage {
-    MenuPage::new(
-        "duo_bot",
-        "Тестовый напарник",
-        vec![
-            MenuItem::label("d_bot_status", "Статус", "Выберите «Тест с ботом»"),
-            opts_duo(
-                "d_follow",
-                "Поведение",
-                d.follow,
-                &["Следовать", "Ждать", "К метке"],
-            ),
-            opts_duo("d_gap", "Дистанция", d.gap, &["2 м", "4 м", "7 м"]),
-            flag_duo("d_passenger", "Садиться пассажиром", d.passenger),
-            MenuItem::action("d_regroup", "Позвать к себе"),
-            MenuItem::action("d_reply_pin", "Попросить отметить позицию"),
-            MenuItem::action("d_bot_toggle", "Отключить бота"),
-            MenuItem::label("d_bot_note", "Назначение", "Проверка сессии без друга"),
-        ],
-    )
-    .with_wide(true)
 }
 fn duo_storage(d: &ds::Settings) -> MenuPage {
     MenuPage::new(
@@ -402,7 +377,6 @@ impl MpMenuController {
             page.as_str(),
             "duo"
                 | "duo_signals"
-                | "duo_bot"
                 | "duo_team"
                 | "host"
                 | "duo_solo"
@@ -478,8 +452,7 @@ impl MpMenuController {
         } else {
             self.config.duo.mode != 0
         };
-        let test = host && self.config.duo.mode == 2;
-        let mut changed = false;
+            let mut changed = false;
         if let Some(p) = self.ui.menu.page_mut(&page) {
             for i in &mut p.items {
                 let old = i.clone();
@@ -514,27 +487,6 @@ impl MpMenuController {
                             .into();
                         }
                         "d_mode_help" => duo_label(i, mode_help(self.config.duo.mode)),
-                        "duo_tools" => i.enabled = test || offline,
-                        "d_bot_status" => duo_label(
-                            i,
-                            match ds::bot_status() {
-                                1 => "Подключение",
-                                2 => "Бот в игре",
-                                3 => "Бот отключён",
-                                4 => "Не удалось подключиться",
-                                _ => "Выберите «Тест с ботом»",
-                            },
-                        ),
-                        "d_bot_toggle" => {
-                            i.enabled = test;
-                            i.label = if ds::bot_status() == 2 {
-                                "Отключить бота"
-                            } else {
-                                "Подключить бота"
-                            }
-                            .into();
-                        }
-                        "d_regroup" | "d_reply_pin" => i.enabled = test && ds::bot_status() == 2,
                         "d_ping" | "d_ping_map" | "d_unping" => i.enabled = live,
                         "d_pin_info" => duo_label(
                             i,
@@ -565,7 +517,7 @@ impl MpMenuController {
                             i,
                             if offline {
                                 if self.config.server_password.is_empty()
-                                    && self.config.duo.mode != 2
+                                   
                                 {
                                     "Задайте пароль в разделе правил"
                                 } else {
@@ -701,7 +653,7 @@ impl MpMenuController {
             "d_hour" if allowed => d.hour = v.min(23),
             "d_min" if allowed => d.minute_slot = v.min(11),
             "d_weather" if allowed => d.weather_index = v.min(150),
-            "d_mode" if allowed && !self.host.active => d.mode = v.min(2),
+            "d_mode" if allowed && !self.host.active => d.mode = v.min(1),
             "d_autosave" => {
                 d.autosave = on;
                 ds::request_save()
@@ -711,9 +663,6 @@ impl MpMenuController {
             "d_regen" => d.regen = on,
             "d_car_god" => d.car_god = on,
             "d_fuel_auto" => d.auto_fuel = on,
-            "d_follow" => d.follow = v.min(2),
-            "d_gap" => d.gap = v.min(2),
-            "d_passenger" => d.passenger = on,
             "d_chime" => d.chime = on,
             "d_pings" => d.pings = on,
             "d_near" => d.near = v.min(2),
@@ -840,9 +789,6 @@ impl MpMenuController {
                     rd::preview_status("Разрешите 3D-просмотр; только одиночная игра");
                 }
             }
-            "d_regroup" => ds::bot_cmd(1),
-            "d_reply_pin" => ds::bot_cmd(2),
-            "d_bot_toggle" => ds::bot_cmd(3),
             "d_clean" => {
                 let d = &mut self.config.duo;
                 d.god = false;

@@ -23,7 +23,6 @@ pub mod duo_state;
 mod road;
 mod drive;
 mod preference_file;
-mod training;
 mod companion;
 pub mod driver;
 pub mod friends;

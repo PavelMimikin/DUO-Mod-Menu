@@ -13,9 +13,9 @@
 use crate::layout::QuadBuilder;
 use crate::quad::Rgba;
 
-pub(crate) const SURFACE: Rgba = Rgba::new(10, 17, 29, 243);
+pub(crate) const SURFACE: Rgba = Rgba::new(16, 18, 28, 243);
 /// Dialogs and cards that sit on top of other panels.
-pub(crate) const SURFACE_SOLID: Rgba = Rgba::new(15, 23, 38, 250);
+pub(crate) const SURFACE_SOLID: Rgba = Rgba::new(27, 30, 44, 250);
 pub(crate) const RAISED: Rgba = Rgba::new(255, 255, 255, 11);
 pub(crate) const RAISED_HI: Rgba = Rgba::new(255, 255, 255, 22);
 pub(crate) const HAIRLINE: Rgba = Rgba::new(255, 255, 255, 22);
@@ -27,10 +27,10 @@ pub(crate) const TEXT2: Rgba = Rgba::new(194, 200, 210, 255);
 pub(crate) const MUTED: Rgba = Rgba::new(157, 177, 200, 255);
 pub(crate) const DISABLED: Rgba = Rgba::new(119, 134, 156, 255);
 
-pub(crate) const ACCENT: Rgba = Rgba::new(91, 233, 209, 255);
-pub(crate) const ACCENT_SOFT: Rgba = Rgba::new(91, 233, 209, 38);
-pub(crate) const ACCENT_LINE: Rgba = Rgba::new(91, 233, 209, 150);
-pub(crate) const ON_ACCENT: Rgba = Rgba::new(7, 29, 38, 255);
+pub(crate) const ACCENT: Rgba = Rgba::new(250, 140, 201, 255);
+pub(crate) const ACCENT_SOFT: Rgba = Rgba::new(250, 140, 201, 38);
+pub(crate) const ACCENT_LINE: Rgba = Rgba::new(250, 140, 201, 150);
+pub(crate) const ON_ACCENT: Rgba = Rgba::new(27, 19, 33, 255);
 pub(crate) const CYAN: Rgba = Rgba::new(98, 210, 232, 255);
 
 pub(crate) const GOOD: Rgba = Rgba::new(91, 214, 138, 255);
