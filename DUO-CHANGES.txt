@@ -1,0 +1,66 @@
+DUO 2.3 RU  |  2026-12-14  |  Modified Vice Link 0.17.1 by NextMP
+Based on GotTwoApples by TideOPL and contributors: https://github.com/TideOPL/GotTwoApples
+
+Changed and added files relative to ViceLink-v0.17.1-source.zip
+
+* README.md
+* crates/vicelink-game/src/vehicle/spawn.rs
+* crates/vicelink-mp-proto/src/conn.rs
+* crates/vicelink-mp-ui/src/duel_overlay.rs
++ crates/vicelink-mp-ui/src/duo_design.rs
++ crates/vicelink-mp-ui/src/duo_meter.rs
+* crates/vicelink-mp-ui/src/font.rs
+* crates/vicelink-mp-ui/src/layout.rs
+* crates/vicelink-mp-ui/src/lib.rs
+* crates/vicelink-mp-ui/src/model.rs
+* crates/vicelink-mp-ui/src/overlays.rs
+* crates/vicelink-mp-ui/src/quad.rs
+* crates/vicelink-mp-ui/src/theme.rs
+* mp/src/account.rs
+* mp/src/chat.rs
++ mp/src/cockpit.rs
++ mp/src/companion.rs
+* mp/src/config.rs
+* mp/src/coop.rs
++ mp/src/drive.rs
+* mp/src/driver.rs
+* mp/src/duel.rs
++ mp/src/duo.rs
++ mp/src/duo_state.rs
+* mp/src/e2e_tests.rs
+* mp/src/host.rs
+* mp/src/input.rs
+* mp/src/lib.rs
+* mp/src/menu.rs
+* mp/src/net/mod.rs
+* mp/src/net/ws_client.rs
++ mp/src/preference_file.rs
++ mp/src/road.rs
++ mp/src/road_catalog.rs
+* mp/src/runtime.rs
+* mp/src/session.rs
++ mp/src/showcase.rs
+* mp/src/sound.rs
+* mp/src/stats.rs
+* mp/src/sync/character.rs
+* mp/src/sync/combat.rs
+* mp/src/sync/coop_scene.rs
+* mp/src/sync/markers.rs
+* mp/src/sync/mission_lock.rs
+* mp/src/sync/players.rs
+* mp/src/sync/presence.rs
+* mp/src/sync/vehicles.rs
+* mp/src/sync/world_env.rs
+* mp/src/sync/world_rules.rs
+* mp/src/toasts.rs
++ mp/src/training.rs
+* mp/src/voice.rs
++ mp/tests/drive_offline.rs
++ mp/tests/duo_offline.rs
++ mp/tests/practice.rs
+* mp-server/src/lib.rs
+* mp-server/src/server/commands.rs
+* mp-server/src/server/duel.rs
+* mp-server/src/server/economy.rs
+* mp-server/src/server.rs
+* mp-server/src/session_events.rs

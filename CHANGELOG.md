@@ -1,0 +1,562 @@
+# Changelog
+
+All notable updates to **Vice Link**: the multiplayer mod `ViceLink.dll`, the server `vicelink-server`, and the server list `vicelink-master`.
+
+---
+
+## 0.17.1 (Vice Link, test build) — 2026-12-14
+
+### Co-op (Experimental): early chapters with only Jason
+- **Fixed:** in chapter 1 the story has only Jason, so a second player was told "X plays Jason, pick another character" and removed after 2 minutes. Now one player is Jason and the others **help with their own characters**: the mod puts them in their Profile character at once, without a kick.
+- A second Jason or Lucia whose story can already switch characters gets 60 seconds to switch to the free one with the character wheel; otherwise they help with their own character.
+- Helpers wait during story cutscenes and are brought next to Jason afterwards, as before.
+- Save a character in **Profile** before you join as a helper, so the mod can put you in it.
+- The Co-op log now writes which other story character your save can switch to.
+
+### Under the hood
+- Everyone in a session needs 0.17.1.
+
+---
+
+## 0.17.0 (Vice Link, test build) — 2026-12-14
+
+### New: Co-op story mode (Experimental)
+Play the GTA VI story together: one player is Jason, one is Lucia, and up to 4 friends join them. **This mode is experimental:** read [docs/COOP.md](docs/COOP.md) · [العربية](docs/COOP.ar.md) before you play.
+- **Host it:** tick **Co-op** on the Host page (or `coop = true` in `server.ini`). The server list now shows **Co-op** next to the server's name. A Co-op server holds **6 players** at most.
+- **The story world stays:** police, random events, trains and traffic work as in the story; no empty world, no mission lock.
+- **Jason and Lucia, one player each:** the first player on each character keeps it. A second one is warned, then removed after two minutes.
+- **Shared missions:** the player on a mission owns the area, and its people (enemies included) are shared with the players near them.
+- **Cutscenes start together:** the first player who reaches a cutscene waits on its first frame until the other reaches it, then it plays for both (60 s at most).
+- **Mission buttons together:** a door, a window, knocking or hitting starts a short scene. The first player waits there until the other does the same, then it plays for both.
+- **Skip by vote:** pressing the game's skip button is a vote. The cutscene is skipped when everyone in it presses skip.
+- **Dialogue choices by vote:** when you lock on to someone and choose (talk, insult, accept, decline...), your choice is a vote. The most chosen option is played for everyone; a tie goes to the first choice.
+- **Players who are not Jason or Lucia** are told to wait during a story cutscene, then brought next to the story players if they are more than 5 m away.
+- **No double Jason or Lucia:** in a mission, the player is the one you see; in a cutscene, the story's own character plays its part and the players are hidden. When a mission seats the story's own character in a player's seat, it is shown there instead of fighting the player for the seat.
+- Each Co-op session writes its own log, `mods\ViceLink\ViceLink-coop-<date>_<time>.log` (chat text is never written).
+
+### Everyone, Co-op or not
+- **Fixed:** a player who opens the pause menu (ESC) no longer disappears for the others after 8 seconds. They stay where they are with **(paused)** next to their name.
+- **Fixed:** a dropped weapon could be refused by the server minutes later (it was matched with another player's weapon).
+- **Fixed:** a weapon someone else picked up stayed on the ground on its owner's screen.
+- **Fixed:** a weapon the server removed after 10 minutes was treated as taken, and could be taken out of your hand.
+- **Fixed:** a player's copy walked to the car for 6 seconds while its owner was already sitting in it.
+- **Fixed:** a car copy blew up when its owner's game only said "wrecked" (a sound jet ski blew up for the other player). Now it blows up only when the owner's car is really destroyed.
+- **Fixed:** a car door opening again and again when a player's copy kept being put back in its seat.
+- New log lines for the next round of fixes: shots per player every 30 s, the server's reason when it refuses a dropped weapon, and more.
+
+### Under the hood
+- Everyone in a session needs 0.17.0.
+- The server list service stores the Co-op flag (already live).
+
+---
+
+## 0.16.0 (Vice Link, test build) — 2026-12-13
+
+### Weapons stay in your hand
+- **Fixed:** a weapon no longer falls out of your hand a moment after you take it out, aiming or not.
+- **Fixed:** other players no longer keep losing and taking out their weapon again on your screen.
+- Weapon attachments are no longer shared with other players or put back on weapons the server returns: the only way the game gives to read them is what made the weapon fall. Attachments already saved on a server stay saved.
+
+### Under the hood
+- Everyone in a session needs 0.16.0.
+
+---
+
+## 0.15.0 (Vice Link, test build) — 2026-12-13
+
+### Weapons: only real drops
+- **Fixed:** picking up a weapon for a full slot, or changing weapons, no longer "drops" the weapon you had. A weapon counts as dropped only when a real weapon appears on the ground next to you.
+- The name of a dropped weapon now shows **above the weapon itself**, and `[E]` appears only when you are close enough to take it.
+- No more duplicated weapons: the server refuses to drop a weapon you don't have, and if someone takes your dropped weapon first, it is taken off you even if you pick it up late.
+- **Your weapons stay after you die:** they come back, with their attachments, a few seconds after you respawn.
+- Other players' copies now also lose the weapons their owner no longer carries.
+- All attachments of a weapon are kept (up to 40), not only the first 15.
+- The server saves the economy safely, so a crash can't leave a broken `economy.txt`.
+
+### Smoother players and cars
+- Other players are shown about **100–150 ms** behind instead of up to 400 ms. Standing still no longer makes the delay grow.
+- After a short network stall, players and cars no longer replay old movement in a rush: only the newest state of each player and car is sent.
+- A player far away gets fewer updates (full rate within 60 m, less further out), so busy servers use less bandwidth. Nobody disappears: map blips keep moving.
+- Swapping drivers no longer makes the car jump between players.
+- Fixed: a player you stayed far from for about 18 minutes could freeze in place.
+
+### A server that stays on
+- **Server update countdown:** before an update, every player sees a banner at the top of the screen with the reason and a countdown. When it reaches zero the server restarts, the banner shows "Restarting…" then "Reconnecting…", and players who joined come back by themselves.
+- Admin commands `update-notice <seconds> <reason>` and `update-cancel` (console or `/` in chat).
+- The server keeps the same identity in the server list across restarts (`server.id`).
+- Daily log files (kept 14 days, `log_days` in `server.ini`), a full console (`say`, `who`, `invite`, `save`, `backup`, `help`...), and a clean shutdown that saves everything.
+- Linux: the server now reaches the server list over https, and comes with Docker, systemd and deploy scripts that build first, back up, switch, and roll back if the new version fails.
+- New guide for running your own always-on server: [docs/HOSTING.md](docs/HOSTING.md) · [العربية](docs/HOSTING.ar.md).
+
+### New look
+- Every menu and overlay is redrawn: rounded glass panels, soft shadows, clearer text, switches and key hints.
+- Server Browser: one card per server with version, region, players, ping and signal bars.
+- New status pill, notifications, death card, scoreboard and 1v1 screens.
+
+### Under the hood
+- Everyone in a session needs 0.15.0.
+- The `[smooth]` log line now shows the playback delay, clock offset and how the other player was moving.
+
+---
+
+## 0.14.0 (Vice Link, test build) — 2026-12-13
+
+### Joining and leaving: the sky camera
+- **Host** and **Join** now lift the camera into the sky like the game's own character switch. Up there the world is cleared and your MP character is put on, then the camera comes down. Nobody sees cars vanish in front of them.
+- **Leave** does the same the other way: the story world, the traffic and your story character come back while the camera is up.
+- The camera can't get stuck: leaving while it is still up brings it down by itself, and a 40 s limit stops it in any case.
+
+### A really empty world (Empty World)
+- **Moving traffic is stopped where the game makes it**, not only removed afterwards: the game's street car spawners are asked to make no random cars during a session. Everything goes back to normal when you leave.
+- New cars far from you are removed the first time they are seen. Cars near you still get a short wait, so nothing pops out in front of you.
+- **Police cars, ambulances and fire trucks** and their crews are never removed, like trains.
+- **Light World** now also clears people who just walk the street, but keeps shop staff, people doing something (sitting, working, talking) and gangs.
+- The world clearing works without a distance limit for the whole session.
+
+### Money and weapons saved on the server
+- **Every player has money** (cash and bank) and **their weapons with attachments**, saved by the server in `economy.txt` next to `server.ini`. The key is your verified Fluxer account (or your name on servers that check no accounts).
+- When you join, your saved weapons come back and you see your money next to your name in **Players**.
+- Chat: `/money`, `/pay <player> <amount>`, `/deposit <amount>`, `/withdraw <amount>`.
+- Server admins: `/give <player> cash|bank <amount>`, `/give <player> weapon <name>`, `/take ...`, `/inv <player>`.
+- **Attachments** (scopes, silencers, grips...) of the weapon in your hand are sent, so other players' copies carry them too.
+- **Dropped weapons are shared:** drop a weapon and everyone near sees its name where it lies. The first one to press **E** next to it gets it. If someone takes it before you pick yours back up, the copy in your hands is taken off, so weapons are never duplicated.
+
+### Looks
+- New server status pill: rounded, with players, signal, ping, HOST or PLAYER and the session clock.
+- **Icons everywhere:** the mod builds its own icons from your game files the first time it starts (about 0.1 s): 106 weapon pictures, menu icons and kill causes. Nothing from the game is shipped.
+- The `↑ ↓ Move` hint is gone from the bottom of the menu.
+- Menu sounds no longer pile up.
+
+### Your privacy in the log
+- The log no longer contains your friend key, your friends list, the join password, the last server's address or your own address when you copy a host link. You can share `ViceLink.log` safely.
+
+### Under the hood
+- Everyone in a session needs 0.14.0.
+- The log now explains where the remaining street cars come from (counts by spawner and by population type), and which people on foot are kept and why.
+- Thanks to **SparkIV** (GPL-3): the icon readers are ports of its code.
+
+---
+
+## 0.13.0 (Vice Link, test build) — 2026-12-13
+
+### Your account
+- **Your character follows your account.** While signed in with Fluxer, your character, its look and your saved characters go to your online profile together with your stats. Sign in on another PC, or after a reinstall, and they come back.
+- The online copy is read once per sign-in, **before** anything is sent, so an old copy on one PC never overwrites a newer one. The newest character wins; stats are merged and keep the larger count of each.
+
+### Fixes from the test session
+- **Stuck in a car:** a player's copy is taken out of the car if it was left sitting there while the player walks.
+- **Getting in:** the copy starts its get-in animation as soon as the player starts getting in, and a passenger walks into the seat with the game's animation instead of popping in.
+- **Cars of other players** can no longer be wrecked on your screen only: their copies take no damage on your side. When the owner's car really is wrecked, it is wrecked for everyone.
+- **Damage between players:**
+  - Hits go through the game's own damage, so there is blood and a hit reaction (before, only the health bar moved).
+  - Players hurt each other **by default** (`players_hurt_each_other`).
+  - One hit can take at most 40% of your health, so a kill always takes at least three hits.
+- **Fists and melee land:** the copy no longer loses its collision at close range during a fist fight.
+- **No slow motion** in a session: not on death, not in focus mode, not in hard car crashes.
+- **Trying a character in the picker** and then closing the menu keeps it (only Cancel goes back).
+- **Story companions** (Jason or Lucia following you) are hidden during a session and come back after it. They are never deleted.
+- **Phone calls** from the game's contacts no longer ring during a session.
+- **Shots from a car window** start at the copy's real gun, so they sound right.
+- **Aiming:** copies aim at what your crosshair really hits (ground, walls, cars), not at a point behind it.
+- **The `G` button** shows only when you really look at a player (the game's own line of sight must hit them), at the bottom right like the game's own button hints.
+- **Copy Link without the tunnel** gives the same public address the server list shows, with a clear note when the port must be opened on the router.
+
+### Looks
+- The server status (ping, players, host) is now a calm glass panel at the top centre.
+- The server list shows each server's version: green when it matches yours, red when it doesn't.
+
+### Settings
+- **Shared NPCs** (`shared_people`) are now on by default.
+
+### Under the hood
+- Everyone in a session needs 0.13.0.
+- The log now says why a hit was ignored.
+- Tests that shared global state no longer fail at random.
+
+---
+
+## 0.12.0 (Vice Link, test build) — 2026-12-13
+
+### Fixes
+- **Trains:** the world clearing never removes train engines or carriages any more. Removing parts of a train made the game send new trains onto the remains, so they piled up and crashed into each other.
+- **Nothing vanishes in front of you:** traffic and people are only removed where the camera can't show them (behind you, or farther than 350 m). The clearing area grows from 150 m to 400 m, so it still keeps up with fast cars. This also stops police cars from appearing and vanishing.
+
+### New
+- **`trains` setting** (`mp.ini` `[sync]`, default `true`): `false` = no random trains while in a session. Normal trains come back when the session ends.
+
+### Under the hood
+- Everyone in a session needs 0.12.0.
+- The 30-second world log also counts what was left alone because it was in view, and train checks.
+
+---
+
+## 0.11.0 (Vice Link, test build) — 2026-12-13
+
+### Fixes
+- **Drive-by pose:** a player shooting or aiming from a car now leans out of the window on the other screen and points where they aim. Aiming from a car is now sent (it was only sent on foot), and the copy uses the game's own seated-aim task, which fires nothing: the mirrored shots stay harmless. When the player stops, the copy sits back in its seat.
+
+### Under the hood
+- Same protocol as 0.10.0 (4): 0.10.0 and 0.11.0 play together, but both players need 0.11.0 to see the lean-out.
+
+## 0.10.0 (Vice Link, test build) — 2026-12-13
+
+### Fixes
+- **Weapons in hand:** a copy now takes the weapon through the same game call your own character uses, and it is only counted as held once the game confirms it. Before, copies kept a gun after the player put it away, or were re-equipped every half second (which also cut punches short).
+- **Gun in the right place:** while a player holds a weapon, their copy moves with the game's own animations, so the gun sits in the hand instead of floating beside it.
+- **Weapons on the back:** each player's carried weapons are sent to the others, and the copy gets them too, so holstered guns show on the body.
+- **Shots and their sound:** the real number of shots (from the ammo in the clip) is sent, so the copy fires exactly as many rounds as the player, in the same rhythm. No more doubled or machine-gun-like sounds from a pistol.
+- **Aim:** where you really aim (your camera, or the player you look at) is sent, so the copy points and fires there, not straight ahead.
+- **Drive-by:** shots fired from a car now show on the other screen (they were dropped before), toward where the shooter aims.
+- **Getting out of a car:** the copy plays the game's own get-out animation instead of popping out. A cancelled entry now stops the copy (it kept climbing in while walking away), changing seats in the same car is instant instead of a 6 s get-in from inside, and a copy is never left sitting in the car.
+- **Fist fights:** punches are detected through the game (the melee state was never read, so it never reached the other player), a hit is credited by the game's own record of who hurt whom, and a hard punch knocks the victim down for a moment.
+- **Hair, face and eyes:** hair, hair colour, head, eyes, brows, lashes, teeth and body are now sent, so a copy looks like the real player instead of the random face it spawned with.
+- **No story character at the start:** while your own body loads, neither your state nor the story character's clothes are sent (others saw the wrong model for about 1.7 s).
+- **Weather on death:** when a player died and the game restarted at the hospital, it moved the clock and changed the weather for everyone. That jump is now undone and not shared.
+- **Smoother movement:** the aim state no longer flickers on and off between shots, a short network stutter holds the last pose instead of switching animations, and the playback delay changes gradually instead of freezing or skipping the copy.
+
+### Under the hood
+- The protocol version is now 4: **0.10.0 only plays with 0.10.0**, and older servers are not listed.
+
+### Known limits
+- A copy shooting from a car fires its bullets but does not lean out of the window (the game has no call for that pose that we could find yet).
+
+## 0.9.0 (Vice Link, test build) — 2026-12-13
+
+### Fixes
+- **A player's game no longer closes after a while near shared NPCs.** The copies of other players' NPCs asked the game for too many different models; when its request slots ran out the game shut itself down. Copies now come one at a time (one every 0.3 s), use at most 6 different models, and at most 2 models load at once.
+- **Shared NPCs are off by default again** while they are tested. The setting is now called `shared_npcs` (in `mp.ini` and `server.ini`); the old `npc_sync = true` from 0.8.0 no longer turns them on. Turn them on in Host Rules → Shared NPCs.
+- **Smoother movement on busy connections:** NPC updates are skipped when the outgoing queue is half full, so player movement is never pushed out by them.
+- **Invite sounds:** game sounds are played with a script owner so they are heard; a sound waiting more than 1.5 s is dropped instead of piling up, and the menu no longer freezes on it.
+- **Cars:** another player's copy now plays the real get-in animation from up to 10 m (was 6 m) and gets 6 s to finish (was 3 s, which cut the animation short). A copy the game no longer has in its seat is seated again, so it no longer stands in a moving car.
+
+- **Shots:** a pistol, revolver, shotgun or sniper fires once per trigger pull on the other screen (one pull used to become two shots and a doubled sound). Automatic weapons repeat only while the trigger is held past 0.15 s. Shots now play when the copy's movement reaches them, not when the packet arrives, so they no longer come in bursts.
+- **Weapons:** after a copy is given a weapon, what it really holds is checked 0.5 s later (was 3 s), so a wrong weapon is fixed sooner.
+- **Respawn and character change:** while you step from one body to the next (about 0.1-0.2 s), your state is not sent. Before, the others saw the story character for a moment: two model swaps, and the copy lost its looks and weapon each time.
+- **Looks log:** each looks send now lists the items sent and the base-body parts that are not sent, to find why hair can look different on the other screen.
+
+### Under the hood
+- Internal parts are renamed to `vicelink-*` (crates, folders, deploy files). The network magic is now `VLMP`, so **0.9.0 only plays with 0.9.0**: everyone updates together. The server settings file is now `vicelink-mp-server.ini`.
+
+### Known limits
+- Weapons on the back are not shown on other players yet (only the weapon in hand is sent).
+- Bullets from other players fly toward where they face, not the exact point they aim at.
+
+### New look
+- **Teleport requests** show a card with Accept / Decline on your duel keys, like a duel invite; it disappears after 20 s.
+- **Who is talking:** names on the right side of the screen with a headset icon, no dark box; you are shown too while you talk.
+- **Player joined / left:** its own card at the top with an icon, instead of a line in the notifications.
+- **About** shows the version and short help; technical lines (paths, hook owner, position) stay in the log only.
+- **Chat:** quick messages are one row — pick with Left/Right, then "Send quick message".
+- **Move menu** (Settings → Screen): the arrows move the menu live, Enter keeps it, Esc undoes. Replaces the X / Y offset lists.
+
+---
+
+## 0.8.0 (Vice Link, test build) — 2026-12-13
+
+### Fixes
+- **Choosing a character no longer closes the game.** The switch asked the game for the player number from a place where that call crashes (it needs a script thread). The local player is always number 0, so the mod uses that now.
+- **Server list address:** the list moved to `https://vicelink.vicelink-mp.workers.dev`. An `mp.ini` with an old default address moves to the new one by itself; a custom address is kept.
+
+### Shared NPCs on by default
+- `npc_sync` is now on for new players and new servers. Turn it off in Host Rules → Shared NPCs, or `npc_sync = false` in `server.ini`.
+
+### New menus
+- **Home page:** cards with the game's own icons and one line under each name. Arrow keys move in all four directions. Players, Scoreboard, Chat and Leave show as cards while you are in a session.
+- **Key bar** at the bottom of every page: the key and what it does right now (Open, Switch, Join, Try on...).
+- **Character:** Enter tries a character on; Enter again on the same one keeps it. The tried one is marked, and Keep / Cancel have icons.
+- **Settings, Host Rules and Account** are split into titled sections (You, Keys, Sound, Screen · Fights, World, Voice, Your Server · Fluxer, Your Stats), each row with an icon. "Host Settings" is now called "Host Rules". Saved settings are unchanged.
+- **Server list:** names in normal case, the host with an icon, "IP hidden" for tunnel servers, and a bar under the player count that shows how full it is.
+- **Voice:** a headset icon next to "Talking" and "... is talking".
+- The UI icons come from your own game files, like the weapon icons (`icons.rgba`, not shipped). Without it the menus work the same, just without icons.
+
+### Testing help
+- The log now follows each invite-sound test for 3 s (`[sound] slot ...` lines), to find why some game sounds stay silent.
+
+---
+
+## 0.7.0 (Vice Link, test build) — 2026-12-12
+
+### New name: Vice Link
+- The mod's new name and look. Its banner is at the top of every menu page and of the README (`docs/brand/vice-link-banner.png`), and is drawn by code: `make_banner.py`.
+- The menu uses the banner's colors: night purple, a pink selection bar and cyan accents.
+- Names shown to players and server owners changed:
+  - the menu, `mp.ini`, the server name, its messages and `server.ini`;
+  - the UPnP entry.
+- **The files are renamed too:**
+  - `ViceLink.dll` with its folder `ViceLink\`;
+  - `vicelink-server.exe` and `vicelink-master.exe`.
+  - If both DLLs were loaded in the same session, Vice Link stays off until the next start, so the two never fight over the game. Delete the old DLL first and this never happens.
+- Server owners: `server.ini` and `bans.txt` keep working as they are.
+
+### 1v1 duels
+- **Challenge:** aim at a player and press **G** (`interact_key`) to open their page, then pick "Challenge to 1v1". Or type `/duel <player>` (also `/1v1`). Aiming picks the player under the crosshair, never just the nearest one, so a crowd is no problem.
+- **Invite card:** it plays a chime and shows a 20 s bar. Press **Y** to accept or **X** to decline (`duel_accept_key`, `duel_decline_key`), or type `/accept` or `/deny`. N stays voice.
+- **Start:**
+  - If the two of you are far apart, the invited player is brought to the challenger.
+  - Both are held still for a 3-2-1-FIGHT countdown in big neon block letters.
+  - **Weapons:** by default each player fights with the weapons they carry, with endless ammo; nothing is given or taken. The host can pick **Duel Set** instead (Host Settings → 1v1 Duel Settings → Weapons, or `duel_weapons = set` in `server.ini`): both get the same weapons (`duel_loadout`; default Girardi ES9, Wortham W-10, Duke 556, Girardi AZ1200) and other weapons can't be taken out. The duel set stays in your inventory afterwards.
+  - The log lists how many weapons you carried before and after a duel, and which ones the duel added (`[duel] over: ... added by the duel: [...]`), to help find a safe way to take them back later.
+- **Rules:**
+  - Duelists hurt only each other, even with PvP off, and nobody else can hurt them. The server checks this too.
+  - The first to `duel_first_to` kills wins (default 10).
+  - The arena is a circle of `duel_arena_m` (default 60 m). 10 s outside it or in a vehicle loses the duel.
+  - After a death you come back inside the arena, away from your opponent, on ground someone stood on.
+- **On screen:**
+  - A score bar with both names, both scores and one light per kill.
+  - At the end, a VICTORY or DEFEAT card with the score.
+  - Everyone else gets a chat line with the result.
+- `/forfeit` gives up. Leaving the server loses the duel.
+- **Time limit:** 30 minutes by default (`duel_minutes`, 0 = none). When it runs out, the most kills wins; equal kills is a **DRAW**. The score bar shows the time left, red in the last minute.
+- **1v1 Duel Settings** (Host Settings): kills to win (3 to 50), time limit (none to 120 min), arena size (40 to 200 m) and weapons (your own / duel set). Saved in `mp.ini`. While you host, a change goes to the server at once (`/duelrules <kills> <minutes> <arena> [own|set]`, host or admin only) and applies from the next duel; a running duel keeps its rules.
+- **Keys:** `G`, `Y` and `X` can be changed in Settings (a key already in use swaps with it). They are kept from the game only while they mean something to the mod (the `[G] Name` hint, a waiting invite), and stay kept until you let go.
+- **No hint through walls:** the `[G] Name` hint uses the game's own line-of-sight check (`HAS_ENTITY_CLEAR_LOS_TO_ENTITY`), five times a second. Each change is logged as `[aim] line of sight ...`.
+- **Needs an MP character** (Profile). Jason and Lucia respawn through the game's hospital, which would end the duel.
+- **Compatibility:** a new capability bit (`DUEL`). Old mods never get an invite, and old servers simply have no duels.
+
+### Stereo voice
+- Voices come from where people stand, left or right of your camera. A voice is never cut from one ear completely.
+
+### Stats
+- Your PvP kills and deaths and your 1v1 wins, losses and draws, on the **Account** page. Kept in `mods\ViceLink\stats.txt`; while signed in they go to your online profile at most once a minute (numbers only).
+
+### Shared NPCs and zones (new, on by default)
+- Players near each other see the **same people**: the player whose area it is (the zone owner) shares the people their game made around them, up to 48 within 200 m; the others hide their own people there and show the owner's.
+- Zones: you join one within 250 m of its owner and leave at 350 m. About 7 KB/s for each player following a zone.
+- On by default. The host can turn it off in **Host Settings → Shared NPCs** (from the next host) or with `npc_sync = false` in `server.ini` / `mp.ini`. Old mods and servers are unaffected (a new capability bit).
+- With Light World (the default) the shared people are the ones Light World keeps: shopkeepers, gangs, people at work. Full Empty World has none to share.
+- Jason and Lucia, players and copies are never touched. Every decision is logged as `[npc] ...`. Design: `docs/research/npc-sync/NOTES.md`.
+
+### Invite sound from the game
+- The 1v1 invite now plays one of the game's own UI sounds, made with the game's sound calls (`_AUDIO_SOUND_SET_CREATE` / `_SOUND_CREATE` / `_PLAY_FRONTEND`, handlers read in the exe).
+- Their names aren't in the game files (numbers only), so **Settings → 1v1 Invite Sound** lists 17 sounds the game's own scripts play, plus the Vice Link chime. Picking one plays it at once; pick the one you like (`invite_sound` in `mp.ini`, default 1).
+- If a game sound can't be made, the chime plays instead and the log says why (`[sound] ...`).
+
+### Server list and accounts on Cloudflare
+- The default list address is now Vice Link's own service (`https://vicelink.vicelink-mp.workers.dev`, the `cloud/` Worker). A saved copy of the old default address moves over by itself; any other address you set is kept.
+
+- More log lines, so a problem can be understood from the log alone: `[stats]` (loaded, each +1, saved or not, online upload), `[keys]` (when G/Y/X are kept from the game and given back), `[voice]` (stereo output), `[duel]` (own or set weapons; the chime failing to play).
+- The HUD corner and About show `Vice Link 0.7.0`.
+- Tests: the memory-guard tests no longer fail now and then when run in parallel.
+
+### Teleport in a vehicle
+- **Driver:** the vehicle is teleported with you and everyone in it. It lands 5 m from the other player and is held for 2 s while the area loads.
+- **Passenger:** a message says the driver can teleport the vehicle. Moving a car another player drives would fight the sync.
+
+## 0.6.0 (modified version, test build, stages B–F) — 2026-12-12
+
+Old mods and servers keep working: every new feature has its own capability bit (`SERVER_EXTRAS`, `VOICE`), so an older side never sees it.
+
+### Chat and admins (server)
+- **Commands:**
+  - `/w <player> <text>` (whisper) and `/r` (reply)
+  - `/me`
+  - `/l` (nearby chat, `nearby_chat_m`, default 40 m)
+  - `/players`
+  - `/help`
+- **Admins:**
+  - `/login <password>` (`admin_password` in `server.ini`; three wrong tries means a kick)
+  - `/kick`, `/ban`, `/unban` (`bans.txt`, by name and IP), `/announce`
+- **Spawn points:** `spawn_points` in `server.ini`. You come back at the one nearest to where you died.
+- **Fix:** coming back after a death now restores health. `SET_ENTITY_HEALTH` was refused because its "no source" argument was 0 (`Arg::NoEntity`).
+
+### On screen
+- **Notifications** in the top right: joins, leaves, kills, friends, whispers.
+- **Death screen:** who killed you, with which weapon, and a countdown ring.
+- **Scoreboard:** hold `~` (`scoreboard_key`).
+
+### Teleport to a player (new)
+- **How to start one:** Players → a player → **Teleport to Player**, or `/tp <player>`.
+- **Server rule:** `teleport = off | ask | on` (default `ask`). With `ask`, the other player answers `/accept` or `/deny` within 30 s. Admins never need to ask.
+- **What happens:** a blue loading card shows, and you are held still for 2 s while the area loads, then let go. It is refused while you are in a vehicle or down.
+
+### Light World (new, default on)
+- With Empty World on, **Keep Shops, Gangs & Parked Cars** (`light_world`) removes only:
+  - moving traffic with its drivers;
+  - new pedestrians walking the streets.
+- **What stays:** shop and scenario people (gang spots are scenario places), parked cars, and the game's map icons.
+- **Addresses checked in the game executable:**
+  - wandering density is `0x06DD5888`, written by `_SET_WANDERING_PED_DENSITY_MULTIPLIER_THIS_FRAME`;
+  - scenario density is `0x06DD588C`, which we leave alone.
+
+### Proximity voice (new)
+- **How to talk:** hold `N` (`voice_key`). Or turn **Open Mic** on, and then one press turns the mic on and the next turns it off (`voice_mode = hold | toggle`).
+- **Range:** you hear players within `voice_range_m` (server, default 60 m). The volume falls off with distance.
+- **Sound:** 16 kHz IMA ADPCM, about 66 kbit/s while talking and nothing while silent.
+- **Microphone:** it opens only while you talk, so Windows' mic mark shows only then.
+- **On screen:** "Talking" and "X is talking" indicators.
+- **Settings:** `voice`, `voice_key`, `voice_mode`, `voice_volume`.
+
+### Accounts and the server list on Cloudflare (new, `cloud/`)
+- **One Worker with D1:**
+  - The same server-list API as `master/`.
+  - Fluxer sign-in.
+  - One-use join tickets.
+  - A small profile per player.
+- **Setup:** see `cloud/README.md`. You create the Cloudflare account and the Fluxer app, and you keep the secrets.
+- **In the mod:** an **Account** page in the menu, with "Sign in with Fluxer" (opens your browser). The token is kept in `account.dat`.
+- **In the server:** a signed-in player shows as verified in `/players`. `accounts_url` in `server.ini` sets where accounts are checked.
+- **Dedicated server:** it can now reach an `https://` server list (through WinHTTP).
+
+### Not done in this build
+- Zones and shared NPCs ("bubble" sync).
+- Stereo panning of voices.
+- Stats written to the online profile.
+
+## 0.5.0 (modified version, test build, stage A) — 2026-12-12
+
+### Your MP character (new)
+- **Profile:** `GotTwoApplesMP\player_profile.ini` keeps your character (model and look) and up to 5 saved characters. Jason and Lucia are refused in the file, the menu and the code.
+- **Picker on first connect:** connected without a character, the menu opens on **Choose Character** (6 categories, 1,400 people from Kerosene's list; each model is checked with the game first, so only models that exist are shown). Pick to try someone on (once per 2.5 s), **Confirm** to keep them. Closing the menu without a character opens it again.
+- **Profile page** (main menu): your character, its status, its looks (Look 1..N, read from the game's outfit store), saved characters, and **Delete My Profile** (asks first).
+- **How it works:** a body of your character is made where you stand, control moves into it (`_CHANGE_PLAYER_TO_PED`), and Jason/Lucia stay hidden 25 m under you (invisible, no collision, frozen, invincible): they are never deleted, so the story keeps working. Side, brawling style, the player health config, health and every weapon you carry go with you; four flags that block fighting are cleared.
+- **After death:** 2.5 s after your body dies you come back as the same character, where you fell (no hospital). Leaving the session gives Jason/Lucia back where you stand.
+- Your body and the hidden story character are excluded from Empty World.
+- Everything is logged as `[character]` and `[profile]` in the mod log.
+- If another mod (Kerosene "Become") puts you in a body, this one leaves it alone and says so in the log.
+
+### Server
+- `require_character = true` in `server.ini` (default false): a player still Jason or Lucia 2 minutes after joining is kicked with "Choose a character (Profile) to play on this server".
+
+### Not done yet in this build
+- Stages B to E (spawn points and death screen, scoreboard key, chat commands, notifications, vehicle doors/lights sync, server and accounts on Cloudflare, voice chat).
+- Turning `require_character` on from the Host Settings page (server.ini only for now).
+
+## 0.4.0 (modified version, test build) — 2026-12-12
+
+From the 0.3.0 test logs, the game files (SparkIV) and the game executable.
+
+### PvP and weapons
+- **Every weapon the game has:** a table of 218 weapon hashes read from the game's weaponinfo files gives each hash its class and name. Only guns mark a shot (knives, bats and throwables no longer fire phantom bullets).
+- **Shots are sent again:** the shooting flag reached the wire state, so copies fire with sound.
+- **Fair damage:** a hit is scaled to the victim's own health bar and capped at 40% of it (a takedown no longer removes the whole bar). A respawned copy starts a new health baseline.
+- **Weapon check:** every 3 s each copy's real weapon is read back and fixed when it differs.
+- **Kill feed:** "A killed B [icon Girardi ES9]", and "B died" when nobody gets the kill.
+
+### World (`mp.ini` `[sync]`)
+- `police = false` (default): max wanted level 0, no random cops, any wanted level cleared. Restored when the session ends.
+- `random_events = false` (default): the 25 random street-event scripts (muggings, frisks, carjackings ...) are asked to exit when they start. Shops, banks and the story controller are never touched.
+- `enter_vehicle_anim = true` (default): a copy within 6 m of the car walks to it and gets in with the game's own animation; after 3 s it is seated anyway.
+
+### Players
+- Late joiners get everyone's health bar at once (it was only sent on change).
+- Friends: duplicates merge, adding a friend says whether they are online, friends' map blips use the companion style.
+- Parked cars keep sending their state, so late joiners see them with the right look.
+- Clothes no longer drift on armed copies (arm release off).
+- Smoothness: a copy just past the snap distance gets 0.4 s to catch up before it is teleported.
+
+### HUD
+- Nameplates: a health bar under the name (PvP), friends' names in green.
+- Ping bars before the corner text; chat names in colors.
+- Color icons: the overlay renderer has a second RGBA texture. Weapon class icons come from `GotTwoApplesMP\icons.rgba` (built from your own game files, not included in the source).
+
+### Not done in this build
+- Getting the same character back after death: the game switches the character through an asynchronous script task (`_CHANGE_PLAYER_PERSCHAR_ASYNC`), which is not safe to call from outside the scripts yet.
+- A Tab scoreboard: Tab is the game's weapon wheel; the Scoreboard page in the menu stays.
+
+## 0.3.0 (modified version, test build) — 2026-12-12
+
+Fixes from the 0.2.0 two-player test logs.
+
+### PvP
+- **Shots were never detected** (no `local firing` line in either log), so copies never fired (no gun sound) and no hit was ever sent. Shooting is now read three ways: the shooting component, the `IS_PED_SHOOTING` leaf the upstream mod uses, and the attack input (left mouse / right trigger) while aiming a weapon.
+- **Punches count:** a copy hurt while we punch is credited to us when it is within 3.5 m.
+- **Copies no longer fall on their own** under PvP (ragdoll off; the victim's own fall still shows through the synced pose).
+- **No respawn loop:** a copy that dies on our side is respawned at most every 1.5 s (the log showed up to 10 respawns per second).
+
+### Weapons
+- While a player holds a weapon, their copy's arms follow the copy's own weapon-holding animation, so the gun sits in the hand instead of floating; the rest of the body stays synced. Experimental.
+
+### Smoothness
+- Received-state buffer 32 -> 64 states, pose buffer 16 -> 32, max playback delay 300 -> 400 ms: tunnel stalls delivered 50+ states in one burst and overflowed it.
+
+### Logging
+- `[local]` / `[remote]`: every change of state, flags, weapon and vehicle seat.
+- `[combat]`: each copy health drop that was not credited, with the reason; attack start shows shooting, attack button and aiming.
+- `[smooth]` shows the buffer delay; `[story]` shows the real state byte and up to 200 lines per scan.
+- Log file limit 8 MiB -> 1 GiB, log queue 512 -> 8192 lines.
+
+## 0.2.0 (modified version, test build) — 2026-12-12
+
+### Fixes for "no damage" and "no weapons"
+- **Copies were spawned fully damage-proof.** Under host PvP they now have no immunity at all (bullets, fire, falls, explosions) and can be attacked by friendly peds (config flag 464). With PvP off they stay protected as before.
+- **Weapon sync:** each copy is given and holds the weapon its player holds, through `CWeaponInventory::AddWeapon` with a fallback and an equip step (never `GIVE_WEAPON_TO_PED`, which crashes). Weapons are retried every 250 ms and the result is logged.
+- Explosive kills are credited for 5 s; there are 5 s of spawn protection after a revive.
+
+### New
+- **Host Settings** entry in the main menu, greyed out unless you host or are not connected: PvP, time of day, next weather, freeze time, password, empty world, public, tunnel, max players, port.
+- **Server password** (`[server] password`); joiners type it on the Join page (`[mp] join_password`). Old servers and clients are unaffected while no password is set.
+- **Health in nameplates** (`name  NN%`) while PvP is on (`Health` event, tag 17, cap `HEALTH`).
+- **Scoreboard** page sorted by kills.
+- **Friend codes** without accounts: each install gets a random id; your code is `Name#1234` (Friends page). Add a friend by code or from the Players page. Friends get `*` in Players and the Server Browser, where their servers are listed first. `FriendId` event (tag 18, cap `FRIENDS`); the server replays ids to late joiners.
+- **Quick messages** on the Chat page.
+
+### Logging
+- `[story]`: the script threads running at start, then each one that starts or ends (to find story phone calls and events).
+- Grouped map-marker summary on entering a session (category, owning script, count, hidden).
+- `[seat]`: each change in how a copy is placed in a car, with the reason (not found, not spawned yet, seat taken, ...).
+- `[smooth]`: every 30 s per player: updates per second, longest gap, stutters, copy position error, teleports.
+- `[weapons]`, `[combat]` and `[world_env]` lines for weapon changes, firing, PvP changes, copy immunity.
+
+## 0.1.0 (modified version, test build) — 2026-12-12
+
+### New: shooting sync and PvP (`mp`, `mp-server`, `mp-proto`)
+- **Shots are mirrored:** while a remote player fires (wire `SHOOTING` flag), their copy fires visual/audio bullets with `damage = 0`. Automatic fire is approximated at 10 rounds/s.
+- **Host PvP switch:** `Settings -> PvP (host: players can kill each other)` / `[server] pvp = false` in `mp.ini` (off by default). The host sends it in the `World` event (`wflag::PVP`).
+- **Victim-authoritative damage:** the shooter reports health its bullets took from a copy (`EventPayload::PlayerHit`, tag 16, cap `PVP`); the victim applies it to its own ped and announces its death with the killer (`Death { killer_id }`). The copy is healed back so it only mirrors the victim.
+- **Server enforcement:** hits are dropped while PvP is off, can only target another connected player, and are delivered only to the victim. A `Death` killer is cleared when PvP is off.
+- **Kill counter:** `K x / D y` against each player on the Players page, a 4 s on-screen notice, and a kill feed in chat.
+- With PvP off nothing changes in how players and copies behave, apart from mirrored bullets.
+
+### Logging (`mp`)
+- Panics anywhere in the mod are now written to `GotTwoApplesMP.log` with thread, file:line and backtrace.
+- The log is moved to `GotTwoApplesMP.old.log` at startup once it exceeds 8 MiB (1 GiB since 0.3.0).
+- Lines dropped because the log queue was full are reported.
+- Full `mp.ini` snapshot at startup; `[combat]` lines for hits, damage, deaths, a capability check, and 30 s totals.
+
+
+### Security (`mp-server`)
+- **Session tokens are now unpredictable:** generated from OS-seeded randomness instead of a near-constant seed.
+- **`Bye` only from the player's own address:** a known token from another address can no longer disconnect a player.
+- **Server-side vehicle ownership:** `VehicleState` is relayed only from the current driver; a takeover is accepted after the driver has been silent for 300 ms (below the client's 350 ms), and new ids must carry the sender's own prefix or that of a player who has left.
+
+### Fixes
+- `gottwoapples-hookhub`: `patch_iat_slot` is now `unsafe fn` (clippy `not_unsafe_ptr_arg_deref` error).
+- `mp/README.md`: build instructions point at the repository root.
+
+---
+
+## MP v2 (`mp-v2-seperate`) — 2026-12-11
+
+### What's New
+
+#### Revamped F11 UI & Server Browser (`crates/gottwoapples-mp-ui`, `mp`)
+- **Modern F11 Interface:** Clean dark translucent panels, uppercase headers with breadcrumb subtitles, inverted high-contrast selection bars with crisp unshadowed dark text, hairline row dividers, and context-aware footer key hints.
+- **Tabular Server Browser:** Dedicated `NAME`, `PLAYERS`, and `PING` / transport columns with two-line rows showing host name, **Cloudflare Tunnel** / **Direct** badge, region, `FULL` status, version mismatch tags, 4-bar signal indicator, and a right-side join indicator.
+- **Auto-Close on Join:** Selecting a server from the Server Browser automatically closes the F11 menu for a fluid transition into the session.
+- **Customizable On-Screen Placement:** Added **Menu Position** (`Top-Left`, `Top-Center`, `Top-Right`, `Left`, `Center`, `Right`, `Bottom-Left`, `Bottom-Center`, `Bottom-Right`) and **Menu X / Y Offset** (`-40%` to `+40%` in `5%` steps, defaulting to **Left / -25%**), persisted in `mp.ini`. Chat overlay automatically repositions so right-anchored or centered menus never clip chat off-screen.
+- **Expanded Renderer Capacity:** Increased `MAX_QUADS` from `512` to `2048` (`256 KiB` persistently mapped upload ring) while keeping a single `DrawInstanced` D3D12 pass with zero work when idle.
+
+#### Networking, Hosting & Server List (`mp`, `mp-server`, `master`)
+- **Standalone MP Mod (`GotTwoApplesMP.dll`):** Runs independently from `mods\` with the v3 session protocol (`UDP` + bundled **Cloudflare Tunnel** `wss://` relay via `cloudflared.exe`, enabled by default to hide host IPs).
+- **Public Server Browser & Master Service (`master`, `mp-server`):** Heartbeat registration and `/v1/servers` public listing support (`servers.hykits.club`), with Docker / Caddy deployment support for 24/7 dedicated `gottwoapples-mp-server` instances.
+
+#### Gameplay, Player, Vehicle & World Sync (`mp/src/sync`, `crates/gottwoapples-game`)
+- **Player Sync:** 30 Hz state sync with 100 ms interpolation, standing jump & climb/vault animations, live player model & additive outfit sync (fixing invisible remote copies), and passenger/seat resolution.
+- **Vehicle Sync:** Network IDs, driver takeover, projective velocity blending, 3D aircraft sync, headlights, high beams, brake lights, indicators, doors (including post-exit door shut), siren/horn/engine, and vehicle radio station/track sync.
+- **World & Session Protection:** Host-driven time-of-day and weather sync (`world_env`), **Empty World** ambient traffic/pedestrian clearing (on by default, preserving MP copies and your last 3 vehicles), HookHub v1.1 protected-entity sharing, and MissionLock blip/autosave management.
+- **Social & Controls:** In-game text **Chat** (default `]`), floating player nameplates, map-wide player blips, **Players** roster page with host kick, and rebindable Menu (`F11`), Chat (`]`), and controller toggle chords (`RB + D-pad Right` default).
+
+### Known Issues & Currently Working On
+
+- **Pre-Join Server Browser Ping:** The master `/v1/servers` listing does not measure per-server RTT prior to connecting; Server Browser rows currently display transport (`TUNNEL` / `UDP`) until connected, after which live RTT appears on the HUD and Players list.
+- **Mid-Mission Detection Check:** The unverified mid-mission native check currently logs diagnostics instead of refusing sessions in free roam while native verification continues.
+- **Long-Range Player Blips:** When a remote player is outside ped streaming range, their map blip falls back to last-known synced coordinates until their ped streams back in.
+- **Build / Protocol Compatibility:** Hosts, dedicated `gottwoapples-mp-server` instances, and clients must run compatible `v3` protocol / `MP_VERSION` builds.
+- **Game & Loader Target:** Targets the game under LarpCity (requires `LARP_TRAINER=1` in `bin\launch.ps1` for controller button interception).
+
+---
+
+## 1.0.0 — 2026-12-09 — Initial Open-Source Release
+
+- Initial public open-source release under `GPL-3.0-or-later`.
+- Unified **GotTwoApples** branding and configuration layout.

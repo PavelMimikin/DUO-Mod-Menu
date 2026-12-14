@@ -1,0 +1,3723 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Pure protocol v3 session state machine (`Server`) with zero socket dependencies.
+//!
+//! All state transitions take an explicit `now: Instant` and return outbound `(SocketAddr, Vec<u8>)`
+//! datagrams, making the core server logic deterministic and straightforward to test both in-memory
+//! and behind real UDP / WebSocket transports.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use vicelink_mp_proto::{
+    Bye, ByeReason, DecodeError, EntityAdmitted, EntityStateMsg, EventPayload, Header, Hello,
+    InfoRequest, InfoResponse, MAX_REASON_BYTES, MP_VERSION, PROTO_VERSION, Packet, PacketType,
+    Payload, PedLooksState, Ping, PlayerPoseMsg, PlayerState, PlayerStateMsg, Pong, Refuse,
+    RefuseReason, ReliableChannel, ReliableEventsMsg, VehicleLooksState, VehicleState, Welcome,
+    WorldState, caps, math::vec3_dist, seq_newer, version_mismatch_message, wflag,
+};
+
+use crate::config::{Config, PoseRelayTier, sanitize_player_name, truncate_utf8};
+use crate::registry::EntityRegistry;
+
+mod commands;
+mod duel;
+mod economy;
+mod npc;
+mod weapon_names;
+pub use commands::{Bans, CONSOLE_ID, CONSOLE_SERVER_COMMANDS, RestartCountdown};
+use crate::session_events::{
+    RosterEntry, encode_player_joined, encode_player_left, encode_roster_events,
+};
+
+/// An outbound datagram addressed to either a real UDP peer or a synthetic `127.0.2.x` WS peer.
+pub type Datagram = (SocketAddr, Vec<u8>);
+
+/// Minimum interval between version-mismatch refusal packets to the same address.
+const REFUSAL_COOLDOWN: Duration = Duration::from_millis(250);
+/// Hard cap on cached [`VehicleLooksState`] entries kept by the server for late joiners.
+const MAX_CACHED_VEHICLE_LOOKS: usize = 128;
+
+/// Public server metadata snapshot returned by [`Server::info`] and [`crate::ServerHandle::info`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub name: String,
+    pub host_name: String,
+    pub players: u8,
+    pub max_players: u8,
+    pub mp_version: String,
+    pub proto_version: u8,
+    pub public: bool,
+    pub uses_tunnel: bool,
+    /// Co-op server (0.17.0): shown as "Co-op" in the server list.
+    pub coop: bool,
+    pub port: u16,
+    pub ws_port: Option<u16>,
+    pub tunnel_url: Option<String>,
+}
+
+/// Per-(sender -> recipient) pose relay timestamps for distance-tiered rate limiting.
+#[derive(Clone, Copy, Debug)]
+struct PoseRelayRecord {
+    last_sent_at: Instant,
+    last_keyframe_at: Option<Instant>,
+}
+
+/// Connected client state tracked by [`Server`].
+#[derive(Clone, Debug)]
+pub struct Client {
+    pub id: u16,
+    pub session_token: u32,
+    pub hello_nonce: u32,
+    pub name: String,
+    pub addr: SocketAddr,
+    pub caps: u32,
+    pub joined: Instant,
+    pub last_rx: Instant,
+    pub last_player_seq: Option<u16>,
+    pub last_pose_seq: Option<u16>,
+    last_pose_relay: HashMap<u16, PoseRelayRecord>,
+    /// When a player state (key = sender id) or vehicle state (key = `1 << 32 | net_id`) was last
+    /// relayed to this client, for the distance-tiered rate ([`crate::config::StateRelayTiers`]).
+    last_state_relay: HashMap<u64, Instant>,
+    pub last_vehicle_seq: HashMap<u32, u16>,
+    pub last_state: Option<PlayerState>,
+    /// Latest versioned [`PedLooksState`] received from this client, replayed to late joiners.
+    pub last_looks: Option<PedLooksState>,
+    /// Friend id this client announced (`FriendId`), replayed to late joiners.
+    pub friend_id: Option<u64>,
+    /// Since when this player's states show a story character (Jason/Lucia); `None` = an MP one.
+    pub story_since: Option<Instant>,
+    /// Co-op: the story character (Jason/Lucia model) this player holds.
+    pub story_claim: Option<u64>,
+    /// Co-op: since when this player plays a story character someone else holds.
+    pub story_taken_since: Option<Instant>,
+    /// Co-op: what this player's game last said: (on a story mission, in a cutscene, mission hash).
+    pub coop_story: (bool, bool, u32),
+    /// Co-op: the other story character this player's save can switch to now (the game's
+    /// partner character hash; `Some(0)` = only one, e.g. chapter 1 has only Jason).
+    pub coop_partner: Option<u32>,
+    /// Co-op: told to play their own character because their story character is taken.
+    pub coop_helper_sent: bool,
+    /// Co-op: the last cutscene (its number in the mission) this player reached, the last one
+    /// the server let play for them, and whether they voted to skip the current one.
+    pub coop_scene: u32,
+    pub coop_released: u32,
+    pub coop_skip: bool,
+    /// Co-op: this player's vote for a lock-on option (control hash) and its order.
+    pub coop_choice: Option<(u32, u64)>,
+    /// `/login` succeeded this session (0.5.0).
+    pub is_admin: bool,
+    /// Wrong `/login` passwords so far.
+    pub login_failures: u8,
+    /// Fluxer name the list service vouched for through `/auth` (0.5.0).
+    pub account: Option<String>,
+    pub reliable: ReliableChannel,
+    pub needs_reliable_ack: bool,
+    /// Smoothed round-trip time in milliseconds (`0` until first sample).
+    pub ping_ms: u16,
+    srtt_ms: Option<f64>,
+    pending_ping: Option<(u32, Instant)>,
+    next_ping_at: Instant,
+    pub packets_rx: u64,
+    /// Money, saved weapons and attachments (0.14.0).
+    pub econ: economy::PlayerEcon,
+}
+
+impl Client {
+    pub fn pos(&self) -> Option<[f32; 3]> {
+        self.last_state.map(|s| s.pos)
+    }
+}
+
+/// Deterministic GotTwoApples MP v3 session server.
+pub struct Server {
+    pub cfg: Config,
+    pub clients: Vec<Client>,
+    pub registry: EntityRegistry,
+    /// Co-op: order of lock-on option votes (a tie goes to the first).
+    pub coop_choice_seq: u64,
+    pub started: Instant,
+    next_player_id: u16,
+    next_ping_nonce: u32,
+    roster_generation: u32,
+    next_roster_at: Instant,
+    refused_at: HashMap<SocketAddr, Instant>,
+    ws_port: Option<u16>,
+    tunnel_url: Option<String>,
+    /// Last reliable `World` event received from the session host, sent to late joiners.
+    last_world: Option<(u16, WorldState)>,
+    duo_rules: Option<(u16, u16)>,
+    last_signal:HashMap<u16,Instant>,
+    /// Latest versioned [`VehicleLooksState`] per vehicle `net_id`, keyed by `net_id` with
+    /// `(owner_id, state)`, replayed to late joiners that negotiate [`caps::VEHICLE_LOOKS`].
+    vehicle_looks: HashMap<u32, (u16, VehicleLooksState)>,
+    /// Current driver of each vehicle `net_id` and when its last `VehicleState` arrived.
+    vehicle_owners: HashMap<u32, (u16, Instant)>,
+    /// Names/IPs refused at the door (`bans.txt`, 0.5.0).
+    pub bans: Bans,
+    /// `/auth` checks running on their own threads: `(player id, name at ask time, result)`.
+    account_checks: commands::AccountChecks,
+    /// Console replies and the update countdown (`commands.rs`).
+    ops: commands::Ops,
+    /// Open `/tp` asks: target id → (who asked, when).
+    teleport_asks: HashMap<u16, (u16, Instant)>,
+    /// 1v1 duels and their invites (0.7.0).
+    duels: duel::Duels,
+    /// Shared NPC zones (0.8.0, `npc_sync`).
+    zones: npc::Zones,
+    /// Money, saved weapons and dropped weapons (0.14.0, `economy.txt`).
+    economy: economy::Economy,
+}
+
+/// Time a player may stay a story character (Jason/Lucia) while `require_character` is on.
+pub const STORY_CHARACTER_GRACE: Duration = Duration::from_secs(120);
+/// Co-op: time to switch to the free story character before playing one's own character.
+const COOP_SWITCH_WAIT: Duration = Duration::from_secs(60);
+const STORY_MODELS: [u64; 2] = [0x6B13_B6B4_3F95_9856, 0xFBF1_DAE4_1545_B75D];
+
+/// A vehicle may change driver only after its owner sent no state for this long. Kept below the
+/// client's `TAKEOVER_OWNER_SILENCE` (350 ms) so a takeover the client allows is never refused.
+const VEHICLE_TAKEOVER_SILENCE: Duration = Duration::from_millis(300);
+/// While the owner's own `PlayerState` still shows them in the driver seat, the car changes hands
+/// only after this much silence: a tunnel stall (gaps up to 1.6 s) no longer hands it to someone
+/// else and back (ping-pong).
+const VEHICLE_OWNER_LOST: Duration = Duration::from_secs(3);
+
+/// Voice volume at `dist` metres: 255 up to 4 m, `(1 - t)^2` falloff, `None` past `range`.
+pub fn voice_gain(dist: f32, range: f32) -> Option<u8> {
+    if !dist.is_finite() || dist > range {
+        return None;
+    }
+    let t = ((dist - 4.0) / (range - 4.0).max(1.0)).clamp(0.0, 1.0);
+    let g = ((1.0 - t) * (1.0 - t) * 255.0).round() as u8;
+    (g > 0).then_some(g)
+}
+
+impl Server {
+    /// Creates a new protocol v3 server instance using `cfg` and start clock `now`.
+    pub fn new(mut cfg: Config, now: Instant) -> Self {
+        cfg.cap_coop_players();
+        let next_roster_at = now + cfg.roster_interval;
+        let bans = Bans::load(cfg.bans_file.clone());
+        if !bans.is_empty() {
+            cfg.logger.info(format!("{} ban entries loaded", bans.len()));
+        }
+        let economy = economy::Economy::new(cfg.economy_file.clone());
+        if economy.ledger.len() > 0 {
+            cfg.logger.info(format!("[economy] {} saved players loaded", economy.ledger.len()));
+        }
+        Self {
+            economy,
+            bans,
+            account_checks: commands::AccountChecks::default(),
+            ops: commands::Ops::default(),
+            teleport_asks: HashMap::new(),
+            duels: duel::Duels::default(),
+            zones: npc::Zones::default(),
+            cfg,
+            clients: Vec::new(),
+            registry: EntityRegistry::new(),
+            coop_choice_seq: 0,
+            started: now,
+            next_player_id: 0,
+            next_ping_nonce: 1,
+            roster_generation: 0,
+            next_roster_at,
+            refused_at: HashMap::new(),
+            ws_port: None,
+            tunnel_url: None,
+            last_world: None,
+            duo_rules: None,
+            last_signal:HashMap::new(),
+            vehicle_looks: HashMap::new(),
+            vehicle_owners: HashMap::new(),
+        }
+    }
+
+    /// Updates transport runtime metadata (bound UDP port, loopback WS port, active tunnel URL).
+    pub fn set_transport_meta(&mut self, port: u16, ws_port: Option<u16>, tunnel_url: Option<String>) {
+        self.cfg.port = port;
+        self.ws_port = ws_port;
+        self.tunnel_url = tunnel_url;
+    }
+
+    /// Server monotonic clock in milliseconds (`u64` for [`ReliableChannel`]).
+    #[inline]
+    pub fn server_time_ms_u64(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.started).as_millis() as u64
+    }
+
+    /// Server monotonic clock in milliseconds (`u32`, wrapping, for wire headers).
+    #[inline]
+    pub fn server_time_ms(&self, now: Instant) -> u32 {
+        self.server_time_ms_u64(now) as u32
+    }
+
+    /// Effective host name: configured `cfg.host_name` if non-empty, else the first connected player.
+    pub fn host_name(&self) -> String {
+        if let Some(ref configured) = self.cfg.host_name {
+            let trimmed = configured.trim();
+            if !trimmed.is_empty() {
+                return truncate_utf8(trimmed, vicelink_mp_proto::MAX_NAME_BYTES);
+            }
+        }
+        self.clients
+            .iter()
+            .min_by_key(|c| c.joined)
+            .map(|c| c.name.clone())
+            .unwrap_or_default()
+    }
+
+    /// Connected player ID of the effective session host, if currently connected.
+    pub fn host_player_id(&self) -> Option<u16> {
+        if let Some(ref configured) = self.cfg.host_name {
+            let trimmed = configured.trim();
+            if !trimmed.is_empty() {
+                let target = truncate_utf8(trimmed, vicelink_mp_proto::MAX_NAME_BYTES);
+                return self
+                    .clients
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&target))
+                    .map(|c| c.id);
+            }
+        }
+        self.clients
+            .iter()
+            .min_by_key(|c| c.joined)
+            .map(|c| c.id)
+    }
+
+    /// Whether this server is configured/running in Cloudflare Tunnel mode.
+    #[inline]
+    pub fn uses_tunnel(&self) -> bool {
+        self.cfg.tunnel || self.tunnel_url.is_some()
+    }
+
+    /// Returns a snapshot of the server's public metadata.
+    pub fn info(&self) -> ServerInfo {
+        ServerInfo {
+            name: self.cfg.name.clone(),
+            host_name: self.host_name(),
+            players: self.clients.len().min(255) as u8,
+            max_players: self.cfg.max_players,
+            mp_version: MP_VERSION.to_owned(),
+            proto_version: PROTO_VERSION,
+            public: self.cfg.public,
+            uses_tunnel: self.uses_tunnel(),
+            coop: self.cfg.coop,
+            port: self.cfg.port,
+            ws_port: self.ws_port,
+            tunnel_url: self.tunnel_url.clone(),
+        }
+    }
+
+    /// Returns the current sorted roster `(id, name, ping_ms)`.
+    pub fn roster(&self) -> Vec<RosterEntry> {
+        let mut entries: Vec<RosterEntry> = self
+            .clients
+            .iter()
+            .map(|c| RosterEntry {
+                player_id: c.id,
+                name: c.name.clone(),
+                ping_ms: c.ping_ms,
+            })
+            .collect();
+        entries.sort_by_key(|e| e.player_id);
+        entries
+    }
+
+    pub fn client(&self, id: u16) -> Option<&Client> {
+        self.clients.iter().find(|c| c.id == id)
+    }
+
+    pub fn client_by_addr(&self, addr: SocketAddr) -> Option<usize> {
+        self.clients.iter().position(|c| c.addr == addr)
+    }
+
+    fn alloc_player_id(&mut self) -> u16 {
+        loop {
+            self.next_player_id = self.next_player_id.wrapping_add(1);
+            if self.next_player_id != 0 && !self.clients.iter().any(|c| c.id == self.next_player_id)
+            {
+                return self.next_player_id;
+            }
+        }
+    }
+
+    fn alloc_session_token(&mut self) -> u32 {
+        loop {
+            // Each RandomState gets fresh OS-seeded SipHash keys, so the output cannot be predicted.
+            let x = RandomState::new().hash_one(self.clients.len()) as u32;
+            if x != 0 && !self.clients.iter().any(|c| c.session_token == x) {
+                return x;
+            }
+        }
+    }
+
+    fn alloc_ping_nonce(&mut self) -> u32 {
+        let n = self.next_ping_nonce;
+        self.next_ping_nonce = self.next_ping_nonce.wrapping_add(1).max(1);
+        n
+    }
+
+    fn unique_name(&self, raw: &str) -> String {
+        let base = sanitize_player_name(raw);
+        if !self.clients.iter().any(|c| c.name.eq_ignore_ascii_case(&base)) {
+            return base;
+        }
+        for n in 2u32..=9999 {
+            let suffix = format!(" ({n})");
+            let prefix = truncate_utf8(
+                &base,
+                vicelink_mp_proto::MAX_NAME_BYTES.saturating_sub(suffix.len()),
+            );
+            let candidate = format!("{prefix}{suffix}");
+            if !self
+                .clients
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&candidate))
+            {
+                return candidate;
+            }
+        }
+        base
+    }
+
+    /// Processes one incoming datagram from `src` and returns all outbound datagrams to send
+    /// immediately (never delaying `PlayerState` or `VehicleState` for a periodic tick).
+    pub fn on_datagram(&mut self, src: SocketAddr, buf: &[u8], now: Instant) -> Vec<Datagram> {
+        let pkt = match Packet::decode(buf) {
+            Ok(p) => p,
+            Err(DecodeError::VersionMismatch { found, expected }) => {
+                return self.refuse_wire_version(src, found, expected, now);
+            }
+            Err(err) => {
+                self.cfg.logger.debug(format!("Ignoring malformed packet from {src}: {err}"));
+                return Vec::new();
+            }
+        };
+
+        let header = pkt.header;
+        match pkt.payload {
+            Payload::InfoRequest(req) => self.on_info_request(src, req, now),
+            Payload::Hello(hello) => self.on_hello(src, header, hello, now),
+            Payload::Ping(ping) => self.on_ping(src, header, ping, now),
+            Payload::Pong(pong) => {
+                self.on_pong(src, header, pong, now);
+                Vec::new()
+            }
+            Payload::Bye(bye) => self.on_bye(src, header, bye, now),
+            Payload::PlayerState(msg) => self.on_player_state(src, header, msg, now),
+            Payload::PlayerPose(msg) => self.on_player_pose(src, header, msg, now),
+            Payload::Voice(msg) => self.on_voice(src, header, msg, now),
+            Payload::VehicleState(vstate) => self.on_vehicle_state(src, header, vstate, now),
+            Payload::ReliableEvents(msg) => self.on_reliable_events(src, header, msg, now),
+            Payload::AckOnly => {
+                self.on_ack_only(src, header, now);
+                Vec::new()
+            }
+            Payload::EntityAdmitRequest(req) => self.on_entity_admit_request(src, header, req, now),
+            Payload::EntityState(msg) => self.on_entity_state(src, header, msg, now),
+            Payload::EntityDespawn(d) => self.on_client_entity_despawn(src, header, d, now),
+            // Server-to-client packets ignored if received from a client.
+            Payload::Welcome(_)
+            | Payload::Refuse(_)
+            | Payload::InfoResponse(_)
+            | Payload::EntityAdmitted(_)
+            | Payload::EntityOwnerChange(_)
+            | Payload::EntityListDigest(_) => Vec::new(),
+        }
+    }
+
+    fn refuse_wire_version(
+        &mut self,
+        src: SocketAddr,
+        found: u8,
+        expected: u8,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        if let Some(&last) = self.refused_at.get(&src)
+            && now.saturating_duration_since(last) < REFUSAL_COOLDOWN
+        {
+            return Vec::new();
+        }
+        self.refused_at.insert(src, now);
+        let msg = truncate_utf8(&version_mismatch_message(expected, found), MAX_REASON_BYTES);
+        self.cfg
+            .logger
+            .warn(format!("Rejected {src} due to protocol version mismatch (found v{found}, expected v{expected})."));
+        let pkt = Packet::new(
+            0,
+            0,
+            0,
+            self.server_time_ms(now),
+            Payload::Refuse(Refuse { reason: RefuseReason::VersionMismatch, message: msg }),
+        );
+        match pkt.encode() {
+            Ok(bytes) => vec![(src, bytes)],
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn refuse_simple(
+        &self,
+        src: SocketAddr,
+        reason: RefuseReason,
+        message: String,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let pkt = Packet::new(
+            0,
+            0,
+            0,
+            self.server_time_ms(now),
+            Payload::Refuse(Refuse {
+                reason,
+                message: truncate_utf8(&message, MAX_REASON_BYTES),
+            }),
+        );
+        match pkt.encode() {
+            Ok(bytes) => vec![(src, bytes)],
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn on_info_request(&self, src: SocketAddr, req: InfoRequest, now: Instant) -> Vec<Datagram> {
+        let resp = InfoResponse {
+            nonce: req.nonce,
+            server_name: self.cfg.name.clone(),
+            host_name: self.host_name(),
+            players: self.clients.len().min(255) as u8,
+            max_players: self.cfg.max_players,
+            mp_version: MP_VERSION.to_owned(),
+            public: self.cfg.public,
+            uses_tunnel: self.uses_tunnel(),
+        };
+        let pkt = Packet::new(
+            0,
+            0,
+            0,
+            self.server_time_ms(now),
+            Payload::InfoResponse(resp),
+        );
+        match pkt.encode() {
+            Ok(bytes) => vec![(src, bytes)],
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn mp_version_compatible(&self, client_ver: &str) -> bool {
+        if self.cfg.strict_mp_version {
+            return client_ver == MP_VERSION;
+        }
+        if client_ver.is_empty() || client_ver == MP_VERSION {
+            return true;
+        }
+        let our_major = MP_VERSION.split('.').next();
+        let their_major = client_ver.split('.').next();
+        our_major.is_some() && our_major == their_major
+    }
+
+    fn on_hello(
+        &mut self,
+        src: SocketAddr,
+        header: Header,
+        hello: Hello,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        if !self.mp_version_compatible(&hello.mp_version) {
+            let msg = format!(
+                "Версии мода отличаются. У вас {}, серверу нужна {}.",
+                hello.mp_version, MP_VERSION
+            );
+            self.cfg.logger.warn(format!("Refused {src}: {msg}"));
+            return self.refuse_simple(src, RefuseReason::VersionMismatch, msg, now);
+        }
+
+        if (hello.caps & self.cfg.required_caps) != self.cfg.required_caps {
+            let msg = format!(
+                "Возможности версий различаются (0x{:08x} и 0x{:08x}).",
+                hello.caps, self.cfg.required_caps
+            );
+            self.cfg.logger.warn(format!("Refused {src}: {msg}"));
+            return self.refuse_simple(src, RefuseReason::VersionMismatch, msg, now);
+        }
+
+        if !self.cfg.password.is_empty() && hello.password != self.cfg.password {
+            let msg = if hello.password.is_empty() {
+                "Укажите пароль в разделе «Подключение».".to_owned()
+            } else {
+                RefuseReason::PasswordInvalid.default_message().to_owned()
+            };
+            self.cfg.logger.warn(format!("Refused {src} ('{}'): wrong or missing password", hello.player_name));
+            return self.refuse_simple(src, RefuseReason::PasswordInvalid, msg, now);
+        }
+
+        if self.bans.is_banned(&hello.player_name, src.ip()) {
+            self.cfg.logger.warn(format!("Refused {src} ('{}'): banned", hello.player_name));
+            return self.refuse_simple(src, RefuseReason::Banned, "Доступ к этому серверу закрыт.".to_owned(), now);
+        }
+
+        let now_ms = self.server_time_ms_u64(now);
+
+        // Idempotent resend of HELLO (e.g. WELCOME was dropped).
+        if let Some(idx) = self
+            .clients
+            .iter()
+            .position(|c| c.addr == src && c.hello_nonce == hello.nonce)
+        {
+            self.clients[idx].last_rx = now;
+            self.clients[idx].reliable.process_header(&header, now_ms);
+            return self.encode_welcome_for(idx, now).into_iter().collect();
+        }
+
+        let mut out = Vec::new();
+
+        // Same endpoint reconnecting with a new nonce: replace prior session cleanly.
+        if let Some(old_idx) = self.client_by_addr(src) {
+            out.extend(self.remove_client(old_idx, ByeReason::Leaving, now));
+        }
+
+        if self.clients.len() >= usize::from(self.cfg.max_players) {
+            self.cfg
+                .logger
+                .info(format!("Refused {src} ({}): server full.", hello.player_name));
+            out.extend(self.refuse_simple(src, RefuseReason::ServerFull, String::new(), now));
+            return out;
+        }
+
+        let id = self.alloc_player_id();
+        let session_token = self.alloc_session_token();
+        let name = self.unique_name(&hello.player_name);
+        let npc_mask = (if self.cfg.npc_sync || self.cfg.coop { u32::MAX } else { !caps::NPC_SYNC }) & if self.cfg.coop { u32::MAX } else { !caps::COOP };
+        let negotiated_caps = hello.caps & self.cfg.server_caps & npc_mask;
+
+        let mut reliable = ReliableChannel::new();
+        reliable.process_header(&header, now_ms);
+
+        let existing_players: Vec<(u16, String)> =
+            self.clients.iter().map(|c| (c.id, c.name.clone())).collect();
+        let existing_looks: Vec<(u16, PedLooksState)> = self
+            .clients
+            .iter()
+            .filter_map(|c| c.last_looks.clone().map(|l| (c.id, l)))
+            .collect();
+        let existing_mods: Vec<(u16, u32, Vec<u32>)> =
+            self.clients.iter().flat_map(|c| c.econ.mods.iter().map(move |(w, k)| (c.id, *w, k.clone()))).collect();
+        let existing_friend_ids: Vec<(u16, u64)> =
+            self.clients.iter().filter_map(|c| c.friend_id.map(|f| (c.id, f))).collect();
+        let mut existing_veh_looks: Vec<(u16, VehicleLooksState)> = self
+            .vehicle_looks
+            .values()
+            .filter(|(owner, _)| self.clients.iter().any(|c| c.id == *owner))
+            .cloned()
+            .collect();
+        existing_veh_looks.sort_by_key(|(owner, l)| (*owner, l.net_id));
+
+        self.clients.push(Client {
+            id,
+            session_token,
+            hello_nonce: hello.nonce,
+            name: name.clone(),
+            addr: src,
+            caps: negotiated_caps,
+            joined: now,
+            last_rx: now,
+            last_player_seq: None,
+            last_pose_seq: None,
+            last_pose_relay: HashMap::new(),
+            last_state_relay: HashMap::new(),
+            last_vehicle_seq: HashMap::new(),
+            last_state: None,
+            last_looks: None,
+            friend_id: None,
+            story_since: None,
+            story_claim: None,
+            story_taken_since: None,
+            coop_story: (false, false, 0),
+            coop_partner: None,
+            coop_helper_sent: false,
+            coop_scene: 0,
+            coop_released: 0,
+            coop_skip: false,
+            coop_choice: None,
+            is_admin: false,
+            login_failures: 0,
+            account: None,
+            reliable,
+            needs_reliable_ack: false,
+            ping_ms: 0,
+            srtt_ms: None,
+            pending_ping: None,
+            next_ping_at: now + self.cfg.ping_interval,
+            packets_rx: 1,
+            econ: economy::PlayerEcon::default(),
+        });
+        let new_idx = self.clients.len() - 1;
+
+        self.cfg.logger.info(format!(
+            "Player '{name}' (id={id}) joined from {src} ({}/{} players). version={} pvp_support={}",
+            self.clients.len(),
+            self.cfg.max_players,
+            hello.mp_version,
+            negotiated_caps & caps::PVP != 0
+        ));
+
+        if let Some(d) = self.encode_welcome_for(new_idx, now) {
+            out.push(d);
+        }
+
+        // Send an immediate RTT probe to the new client.
+        if let Some(d) = self.send_ping_to(new_idx, now) {
+            out.push(d);
+        }
+
+        // Broadcast PlayerJoined for the newcomer to every other connected client.
+        let join_ev = encode_player_joined(id, &name);
+        for i in 0..self.clients.len() {
+            if i == new_idx {
+                continue;
+            }
+            self.clients[i].reliable.enqueue(0, join_ev.clone());
+            out.extend(self.flush_reliable_for(i, now));
+        }
+
+        // Inform the newly joined client of players already in the session, followed by the
+        // host's cached world time/weather state (after existing players so the newcomer's roster
+        // already resolves the host's player_id when the World event arrives).
+        let mut flush_new = false;
+        if !existing_players.is_empty() {
+            for (pid, pname) in existing_players {
+                self.clients[new_idx]
+                    .reliable
+                    .enqueue(0, encode_player_joined(pid, &pname));
+            }
+            flush_new = true;
+        }
+        // Include the current mission identifiers for a partner joining an ongoing story.
+        if self.cfg.coop && (negotiated_caps & caps::COOP)!=0 {
+            let jobs: Vec<_>=self.clients.iter().filter(|c|c.id!=id && c.coop_story.0).map(|c|(c.id,c.coop_story)).collect();
+            for (pid,(active,scene,hash)) in jobs {
+                self.clients[new_idx].reliable.enqueue(0,crate::session_events::encode_coop_story(pid,active,scene,hash));
+                flush_new=true;
+            }
+        }
+        // The host's last settings travel with the roster for a late join or reconnect.
+        if let Some((host, value))=self.duo_rules && host!=id && self.host_player_id()==Some(host) && self.cfg.coop {
+            self.clients[new_idx].reliable.enqueue(0, crate::session_events::encode_duo_rules(value));
+            flush_new=true;
+        }
+        if let Some((host_id, world)) = self.last_world
+            && host_id != id
+            && self.host_player_id() == Some(host_id)
+        {
+            self.clients[new_idx]
+                .reliable
+                .enqueue(host_id, EventPayload::World(world));
+            flush_new = true;
+        }
+        if (negotiated_caps & caps::PED_LOOKS) != 0 {
+            for (pid, looks) in existing_looks {
+                self.clients[new_idx]
+                    .reliable
+                    .enqueue(pid, EventPayload::PedLooks(looks));
+                flush_new = true;
+            }
+        }
+        if (negotiated_caps & caps::SERVER_EXTRAS) != 0 && !self.cfg.spawn_points.is_empty() {
+            self.clients[new_idx]
+                .reliable
+                .enqueue(0, crate::session_events::encode_spawn_points(&self.cfg.spawn_points));
+            flush_new = true;
+        }
+        if (negotiated_caps & caps::FRIENDS) != 0 {
+            for (pid, id) in existing_friend_ids {
+                self.clients[new_idx].reliable.enqueue(pid, EventPayload::FriendId { id });
+                flush_new = true;
+            }
+        }
+        if (negotiated_caps & caps::VEHICLE_LOOKS) != 0 {
+            for (owner_id, vlooks) in existing_veh_looks {
+                self.clients[new_idx]
+                    .reliable
+                    .enqueue(owner_id, EventPayload::VehicleLooks(vlooks));
+                flush_new = true;
+            }
+        }
+        if (negotiated_caps & caps::ECONOMY) != 0 {
+            for (pid, weapon, keys) in existing_mods {
+                self.clients[new_idx].reliable.enqueue(pid, EventPayload::WeaponMods { weapon, keys });
+                flush_new = true;
+            }
+        }
+        if flush_new {
+            out.extend(self.flush_reliable_for(new_idx, now));
+        }
+        out.extend(self.econ_attach(id, now));
+
+        out
+    }
+
+    fn encode_welcome_for(&mut self, idx: usize, now: Instant) -> Option<Datagram> {
+        let now_ms = self.server_time_ms_u64(now);
+        let host_name = self.host_name();
+        let c = &mut self.clients[idx];
+        let header = c.reliable.build_header(PacketType::Welcome, now_ms);
+        c.needs_reliable_ack = false;
+        let welcome = Welcome {
+            nonce: c.hello_nonce,
+            session_token: c.session_token,
+            player_id: c.id,
+            server_name: self.cfg.name.clone(),
+            host_player_name: host_name,
+            max_players: self.cfg.max_players,
+            player_tick_hz: self.cfg.player_tick_hz,
+            vehicle_tick_hz: self.cfg.vehicle_tick_hz,
+            traffic_tick_hz: self.cfg.traffic_tick_hz,
+            server_time_ms: now_ms as u32,
+            caps: c.caps,
+        };
+        let pkt = Packet { header, payload: Payload::Welcome(welcome) };
+        pkt.encode().ok().map(|b| (c.addr, b))
+    }
+
+    fn send_ping_to(&mut self, idx: usize, now: Instant) -> Option<Datagram> {
+        let nonce = self.alloc_ping_nonce();
+        let now_ms = self.server_time_ms_u64(now);
+        let ping_interval = self.cfg.ping_interval;
+        let c = &mut self.clients[idx];
+        c.pending_ping = Some((nonce, now));
+        c.next_ping_at = now + ping_interval;
+        let header = c.reliable.build_header(PacketType::Ping, now_ms);
+        c.needs_reliable_ack = false;
+        let pkt = Packet {
+            header,
+            payload: Payload::Ping(Ping { client_time_ms: now_ms as u32, nonce }),
+        };
+        pkt.encode().ok().map(|b| (c.addr, b))
+    }
+
+    fn on_ping(&mut self, src: SocketAddr, header: Header, ping: Ping, now: Instant) -> Vec<Datagram> {
+        let now_ms = self.server_time_ms_u64(now);
+        let rx_ts = now_ms as u32;
+        if let Some(idx) = self.client_by_addr(src) {
+            let c = &mut self.clients[idx];
+            c.last_rx = now;
+            c.packets_rx += 1;
+            c.reliable.process_header(&header, now_ms);
+            Self::sync_reliable_rtt(c);
+            let out_hdr = c.reliable.build_header(PacketType::Pong, now_ms);
+            c.needs_reliable_ack = false;
+            let pkt = Packet {
+                header: out_hdr,
+                payload: Payload::Pong(Pong {
+                    client_time_ms: ping.client_time_ms,
+                    server_rx_ms: rx_ts,
+                    server_tx_ms: rx_ts,
+                    nonce: ping.nonce,
+                }),
+            };
+            return pkt.encode().ok().map(|b| (src, b)).into_iter().collect();
+        }
+        // Unconnected ping probe: still answer cleanly so latency tools work.
+        let pkt = Packet::new(
+            0,
+            0,
+            0,
+            rx_ts,
+            Payload::Pong(Pong {
+                client_time_ms: ping.client_time_ms,
+                server_rx_ms: rx_ts,
+                server_tx_ms: rx_ts,
+                nonce: ping.nonce,
+            }),
+        );
+        pkt.encode().ok().map(|b| (src, b)).into_iter().collect()
+    }
+
+    fn on_pong(&mut self, src: SocketAddr, header: Header, pong: Pong, now: Instant) {
+        let Some(idx) = self.client_by_addr(src) else { return };
+        let now_ms = self.server_time_ms_u64(now);
+        let c = &mut self.clients[idx];
+        c.last_rx = now;
+        c.packets_rx += 1;
+        c.reliable.process_header(&header, now_ms);
+        if let Some((expected_nonce, sent_at)) = c.pending_ping
+            && expected_nonce == pong.nonce
+        {
+            c.pending_ping = None;
+            let sample_ms = now.saturating_duration_since(sent_at).as_secs_f64() * 1000.0;
+            let next_srtt = match c.srtt_ms {
+                None => sample_ms,
+                Some(prev) => 0.75 * prev + 0.25 * sample_ms,
+            };
+            c.srtt_ms = Some(next_srtt);
+            c.ping_ms = next_srtt.round().clamp(0.0, f64::from(u16::MAX)) as u16;
+        } else {
+            Self::sync_reliable_rtt(c);
+        }
+    }
+
+    fn sync_reliable_rtt(c: &mut Client) {
+        if c.srtt_ms.is_none()
+            && let Some(srtt) = c.reliable.srtt_ms()
+        {
+            c.ping_ms = srtt.round().clamp(0.0, f64::from(u16::MAX)) as u16;
+        }
+    }
+
+    fn on_bye(&mut self, src: SocketAddr, header: Header, bye: Bye, now: Instant) -> Vec<Datagram> {
+        // Only the player's own endpoint may end its session; a token alone is not enough.
+        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        if bye.session_token != 0 && self.clients[idx].session_token != bye.session_token {
+            return Vec::new();
+        }
+        let now_ms = self.server_time_ms_u64(now);
+        self.clients[idx].reliable.process_header(&header, now_ms);
+        self.remove_client(idx, bye.reason, now)
+    }
+
+    fn on_ack_only(&mut self, src: SocketAddr, header: Header, now: Instant) {
+        let Some(idx) = self.client_by_addr(src) else { return };
+        let now_ms = self.server_time_ms_u64(now);
+        let c = &mut self.clients[idx];
+        c.last_rx = now;
+        c.packets_rx += 1;
+        c.reliable.process_header(&header, now_ms);
+        Self::sync_reliable_rtt(c);
+    }
+
+    /// Immediately relays a `PlayerState` to every other permitted client, preserving the
+    /// sender's `header.seq` and `header.timestamp_ms` verbatim.
+    fn on_player_state(
+        &mut self,
+        src: SocketAddr,
+        header: Header,
+        mut msg: PlayerStateMsg,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        let now_ms = self.server_time_ms_u64(now);
+        let urgent;
+        let sender_id = {
+            let c = &mut self.clients[idx];
+            c.last_rx = now;
+            c.packets_rx += 1;
+            c.reliable.process_header(&header, now_ms);
+            Self::sync_reliable_rtt(c);
+            if c.last_player_seq.is_some_and(|last| !seq_newer(header.seq, last)) {
+                return Vec::new();
+            }
+            c.last_player_seq = Some(header.seq);
+            // A new action (state, car, seat, model) reaches far observers at once, not on their next slot.
+            urgent = c.last_state.is_none_or(|p| {
+                (p.state_id, p.vehicle_net_id, p.seat, p.model_hash)
+                    != (msg.state.state_id, msg.state.vehicle_net_id, msg.state.seat, msg.state.model_hash)
+            });
+            c.last_state = Some(msg.state);
+            if STORY_MODELS.contains(&msg.state.model_hash) {
+                c.story_since.get_or_insert(now);
+            } else if msg.state.model_hash != 0 {
+                c.story_since = None;
+            }
+            c.id
+        };
+        let mut out = if self.cfg.coop { self.coop_story_claim(idx, msg.state.model_hash, now) } else { Vec::new() };
+        if self.cfg.coop && self.clients[idx].story_taken_since.is_some_and(|t| now.saturating_duration_since(t) >= STORY_CHARACTER_GRACE) {
+            self.cfg.logger.warn(format!("Kicking player {sender_id}: still a story character someone else plays after {STORY_CHARACTER_GRACE:?}"));
+            out.extend(self.kick(sender_id, Some("Этот герой занят. Выберите другого в профиле"), now));
+            return out;
+        }
+        if self.cfg.require_character
+            && !self.cfg.coop
+            && self.clients[idx].story_since.is_some_and(|t| now.saturating_duration_since(t) >= STORY_CHARACTER_GRACE)
+        {
+            self.cfg.logger.warn(format!("Kicking player {sender_id}: still a story character (Jason/Lucia) after {STORY_CHARACTER_GRACE:?}"));
+            return self.kick(sender_id, Some("Для игры выберите персонажа в профиле"), now);
+        }
+
+        msg.player_id = sender_id;
+        let relay_pkt = Packet {
+            header: Header::new(
+                PacketType::PlayerState,
+                header.seq,
+                0,
+                0,
+                header.timestamp_ms,
+            ),
+            payload: Payload::PlayerState(msg),
+        };
+        let Ok(base_bytes) = relay_pkt.encode() else {
+            return out;
+        };
+
+        out.extend(self.relay_state_bytes(sender_id, msg.state.pos, &base_bytes, u64::from(sender_id), urgent, now));
+        out
+    }
+
+    /// Co-op: Jason and Lucia go to one player each, the first one seen playing them. A second
+    /// one is told once and gets [`STORY_CHARACTER_GRACE`]; leaving or changing body frees it.
+    fn coop_story_claim(&mut self, idx: usize, model: u64, now: Instant) -> Vec<Datagram> {
+        if model == 0 {
+            return Vec::new();
+        }
+        let id = self.clients[idx].id;
+        if !STORY_MODELS.contains(&model) {
+            if let Some(old) = self.clients[idx].story_claim.take() {
+                self.cfg.logger.info(format!("[coop] {} let go of story character {old:#x}", self.clients[idx].name));
+            }
+            self.clients[idx].story_taken_since = None;
+            self.clients[idx].coop_helper_sent = false;
+            return Vec::new();
+        }
+        if self.clients[idx].story_claim == Some(model) {
+            return Vec::new();
+        }
+        if self.clients[idx].coop_story.0 {
+            // On a story mission: a mission that needs only Jason or only Lucia may switch this
+            // player to the other one. That is the story's doing, so it is not a conflict.
+            self.clients[idx].story_taken_since = None;
+            return Vec::new();
+        }
+        let holder = self.clients.iter().find(|c| c.id != id && c.story_claim == Some(model)).map(|c| c.name.clone());
+        let who = if model == STORY_MODELS[0] { "Люсия" } else { "Джейсон" };
+        match holder {
+            None => {
+                let c = &mut self.clients[idx];
+                c.story_claim = Some(model);
+                c.story_taken_since = None;
+                self.cfg.logger.info(format!("[coop] {} plays {who}", c.name));
+                Vec::new()
+            }
+            Some(holder) => {
+                self.clients[idx].story_claim = None;
+                let other = if model == STORY_MODELS[0] { STORY_MODELS[1] } else { STORY_MODELS[0] };
+                let other_who = if other == STORY_MODELS[0] { "Люсия" } else { "Джейсон" };
+                let other_free = !self.clients.iter().any(|c| c.story_claim == Some(other));
+                // The save can switch to the other one now (chapter 1 has only Jason: no).
+                let can_switch = other_free && self.clients[idx].coop_partner.is_some_and(|p| p != 0);
+                let name = self.clients[idx].name.clone();
+                let Some(since) = self.clients[idx].story_taken_since else {
+                    self.clients[idx].story_taken_since = Some(now);
+                    if can_switch {
+                        self.cfg.logger.info(format!("[coop] {name} is {who} too, but {holder} plays {who}: told to switch to {other_who}"));
+                        let line = format!("{holder} уже выбрал героя {who}. Выберите в колесе героя {other_who}. Через 60 с вы станете помощником.");
+                        return self.tell(id, &line, now);
+                    }
+                    let why = if other_free {
+                        format!("{holder} выбрал героя {who}. Другие сюжетные роли у вас пока закрыты")
+                    } else {
+                        format!("{holder} выбрал героя {who}. Герой {other_who} тоже занят")
+                    };
+                    return self.coop_make_helper(idx, &why, now);
+                };
+                if !self.clients[idx].coop_helper_sent && now.saturating_duration_since(since) >= COOP_SWITCH_WAIT {
+                    return self.coop_make_helper(idx, &format!("{holder} уже выбрал героя {who}"), now);
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// Co-op: this player's story character is taken: they play their own character and help
+    /// (they wait in cutscenes and are brought to the story players after them).
+    fn coop_make_helper(&mut self, idx: usize, why: &str, now: Instant) -> Vec<Datagram> {
+        let (id, name) = (self.clients[idx].id, self.clients[idx].name.clone());
+        self.clients[idx].coop_helper_sent = true;
+        self.cfg.logger.info(format!("[coop] {name} plays their own character and helps: {why}"));
+        let text = format!("{why}. Вы помогаете напарнику своим персонажем.");
+        self.send_event(id, 0, crate::session_events::encode_coop_helper(&text), now)
+    }
+
+    /// Relays one voice frame to every `VOICE` peer within `voice_range_m`, with the volume set
+    /// from distance (full up to 4 m, then falling off as a square to silence at the range).
+    /// Peers whose position is not known yet don't get it.
+    fn on_voice(&mut self, src: SocketAddr, header: Header, mut msg: vicelink_mp_proto::voice::VoiceMsg, now: Instant) -> Vec<Datagram> {
+        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        let now_ms = self.server_time_ms_u64(now);
+        let (sender_id, sender_pos) = {
+            let c = &mut self.clients[idx];
+            c.last_rx = now;
+            c.packets_rx += 1;
+            c.reliable.process_header(&header, now_ms);
+            if (c.caps & caps::VOICE) == 0 {
+                return Vec::new();
+            }
+            (c.id, c.pos())
+        };
+        let range = self.cfg.voice_range_m;
+        let Some(spos) = sender_pos.filter(|_| range > 0.0) else { return Vec::new() };
+        msg.player_id = sender_id;
+        let mut out = Vec::new();
+        for other in &self.clients {
+            if other.id == sender_id || (other.caps & caps::VOICE) == 0 {
+                continue;
+            }
+            let Some(gain) = other.pos().and_then(|p| voice_gain(vec3_dist(spos, p), range)) else { continue };
+            msg.gain = gain;
+            let (ack, ack_bits) = other.reliable.ack_state();
+            let pkt = Packet { header: Header::new(PacketType::Voice, header.seq, ack, ack_bits, header.timestamp_ms), payload: Payload::Voice(msg.clone()) };
+            if let Ok(bytes) = pkt.encode() {
+                out.push((other.addr, bytes));
+            }
+        }
+        out
+    }
+
+    /// Immediately relays a `PlayerPose` (unreliable, latest-wins) only to peers that negotiated
+    /// [`caps::PED_POSE`], rate-tiered by distance (`30 / 15 / 10 / 0 Hz` at `25 / 60 / 120 m`)
+    /// using the positions tracked from `PlayerState`. Optional clothing rotations are preserved
+    /// at close range (`<= 25 m`) and stripped beyond `25 m`.
+    fn on_player_pose(
+        &mut self,
+        src: SocketAddr,
+        header: Header,
+        mut msg: PlayerPoseMsg,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        let now_ms = self.server_time_ms_u64(now);
+        let (sender_id, sender_pos) = {
+            let c = &mut self.clients[idx];
+            c.last_rx = now;
+            c.packets_rx += 1;
+            c.reliable.process_header(&header, now_ms);
+            Self::sync_reliable_rtt(c);
+            if (c.caps & caps::PED_POSE) == 0 {
+                return Vec::new();
+            }
+            if c.last_pose_seq.is_some_and(|last| !seq_newer(msg.pose_seq, last)) {
+                return Vec::new();
+            }
+            c.last_pose_seq = Some(msg.pose_seq);
+            (c.id, c.pos())
+        };
+
+        msg.player_id = sender_id;
+        let is_keyframe = msg.is_keyframe();
+        let has_clothing = msg.has_clothing();
+        let tiers = self.cfg.pose_tiers;
+
+        // Decide which recipients receive this pose (and whether clothing should be stripped).
+        let mut targets: Vec<(usize, bool)> =
+            Vec::with_capacity(self.clients.len().saturating_sub(1));
+        for i in 0..self.clients.len() {
+            if self.clients[i].id == sender_id {
+                continue;
+            }
+            // Capability isolation: old clients without PED_POSE never receive packet type 19.
+            if (self.clients[i].caps & caps::PED_POSE) == 0 {
+                continue;
+            }
+            let rpos = self.clients[i].pos();
+            if let Some(spos) = sender_pos
+                && !self.cfg.should_relay(sender_id, self.clients[i].id, spos, rpos)
+            {
+                continue;
+            }
+            let tier = match (sender_pos, rpos) {
+                (Some(spos), Some(rpos)) => tiers.classify(vec3_dist(spos, rpos)),
+                // Before both peers report an initial PlayerState position, treat as close range.
+                _ => PoseRelayTier::Close,
+            };
+            let Some(min_interval) = tiers.min_interval(tier) else {
+                continue;
+            };
+            let allow = match self.clients[i].last_pose_relay.get(&sender_id) {
+                None => true,
+                Some(rec) => {
+                    now.saturating_duration_since(rec.last_sent_at) >= min_interval
+                        || (is_keyframe
+                            && rec.last_keyframe_at.is_none_or(|t| {
+                                now.saturating_duration_since(t) >= tiers.keyframe_bypass_cooldown
+                            }))
+                }
+            };
+            if !allow {
+                continue;
+            }
+            let prev_kf = self.clients[i]
+                .last_pose_relay
+                .get(&sender_id)
+                .and_then(|r| r.last_keyframe_at);
+            self.clients[i].last_pose_relay.insert(
+                sender_id,
+                PoseRelayRecord {
+                    last_sent_at: now,
+                    last_keyframe_at: if is_keyframe { Some(now) } else { prev_kf },
+                },
+            );
+            let strip_clothing = has_clothing && tier != PoseRelayTier::Close;
+            targets.push((i, strip_clothing));
+        }
+
+        if targets.is_empty() {
+            return Vec::new();
+        }
+
+        let need_full = targets.iter().any(|&(_, strip)| !strip);
+        let need_stripped = targets.iter().any(|&(_, strip)| strip);
+
+        let full_bytes = if need_full {
+            let pkt = Packet {
+                header: Header::new(
+                    PacketType::PlayerPose,
+                    header.seq,
+                    0,
+                    0,
+                    header.timestamp_ms,
+                ),
+                payload: Payload::PlayerPose(msg.clone()),
+            };
+            match pkt.encode() {
+                Ok(b) => Some(b),
+                Err(_) => return Vec::new(),
+            }
+        } else {
+            None
+        };
+
+        let stripped_bytes = if need_stripped {
+            let mut stripped = msg;
+            stripped.strip_clothing();
+            let pkt = Packet {
+                header: Header::new(
+                    PacketType::PlayerPose,
+                    header.seq,
+                    0,
+                    0,
+                    header.timestamp_ms,
+                ),
+                payload: Payload::PlayerPose(stripped),
+            };
+            match pkt.encode() {
+                Ok(b) => Some(b),
+                Err(_) => return Vec::new(),
+            }
+        } else {
+            None
+        };
+
+        let mut out = Vec::with_capacity(targets.len());
+        for (i, strip) in targets {
+            let Some(base) = (if strip { stripped_bytes.as_deref() } else { full_bytes.as_deref() })
+            else {
+                continue;
+            };
+            let other = &self.clients[i];
+            let mut bytes = base.to_vec();
+            let (ack, ack_bits) = other.reliable.ack_state();
+            bytes[8..10].copy_from_slice(&ack.to_le_bytes());
+            bytes[10..14].copy_from_slice(&ack_bits.to_le_bytes());
+            out.push((other.addr, bytes));
+        }
+        out
+    }
+
+    /// Immediately relays a `VehicleState` to every other permitted client, preserving the
+    /// sender's `header.seq` and `header.timestamp_ms` verbatim.
+    fn on_vehicle_state(
+        &mut self,
+        src: SocketAddr,
+        header: Header,
+        mut vstate: VehicleState,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        let now_ms = self.server_time_ms_u64(now);
+        let sender_id = {
+            let c = &mut self.clients[idx];
+            c.last_rx = now;
+            c.packets_rx += 1;
+            c.reliable.process_header(&header, now_ms);
+            Self::sync_reliable_rtt(c);
+            if c.last_vehicle_seq
+                .get(&vstate.net_id)
+                .is_some_and(|&last| !seq_newer(header.seq, last))
+            {
+                return Vec::new();
+            }
+            c.last_vehicle_seq.insert(vstate.net_id, header.seq);
+            c.id
+        };
+
+        if !self.may_drive(sender_id, vstate.net_id, now) {
+            return Vec::new();
+        }
+        self.vehicle_owners.insert(vstate.net_id, (sender_id, now));
+
+        vstate.owner_id = sender_id;
+        let relay_pkt = Packet {
+            header: Header::new(
+                PacketType::VehicleState,
+                header.seq,
+                0,
+                0,
+                header.timestamp_ms,
+            ),
+            payload: Payload::VehicleState(vstate),
+        };
+        let Ok(base_bytes) = relay_pkt.encode() else {
+            return Vec::new();
+        };
+
+        self.relay_state_bytes(sender_id, vstate.pos, &base_bytes, (1 << 32) | u64::from(vstate.net_id), false, now)
+    }
+
+    /// `true` while the session host's latest `World` event has [`wflag::PVP`] set.
+    pub fn pvp_enabled(&self) -> bool {
+        self.last_world.is_some_and(|(_, w)| w.flags & wflag::PVP != 0)
+    }
+
+    /// Drops `PlayerHit` events unless the hit is allowed (PvP on, or both in the same duel; never
+    /// across a duel's edge) and the victim is another connected player, and clears a `Death`
+    /// killer the server cannot vouch for the same way.
+    fn police_pvp_events(
+        &self,
+        sender_id: u16,
+        events: Vec<vicelink_mp_proto::ReliableEvent>,
+    ) -> Vec<vicelink_mp_proto::ReliableEvent> {
+        let pvp = self.pvp_enabled();
+        let other_player = |id: u16| id != sender_id && self.clients.iter().any(|c| c.id == id);
+        events
+            .into_iter()
+            .filter_map(|mut ev| {
+                match &mut ev.payload {
+                    EventPayload::PlayerHit { victim_id, .. } => {
+                        if !other_player(*victim_id) || !self.duels.hit_allowed(sender_id, *victim_id, pvp) {
+                            return None;
+                        }
+                    }
+                    EventPayload::Death { killer_id, .. } => {
+                        // The sender is the victim.
+                        if *killer_id != 0 && (!other_player(*killer_id) || !self.duels.hit_allowed(*killer_id, sender_id, pvp)) {
+                            *killer_id = 0;
+                        }
+                    }
+                    _ => {}
+                }
+                Some(ev)
+            })
+            .collect()
+    }
+
+    /// Whether `sender` may publish state for vehicle `net_id`: it already drives it; the owner
+    /// left the driver seat (by its `PlayerState`) and the sender sits there now, or the owner went
+    /// quiet ([`VEHICLE_TAKEOVER_SILENCE`]); the owner still sits there but went silent for
+    /// [`VEHICLE_OWNER_LOST`]; or the id is new and carries the sender's own `(player_id << 16)`
+    /// prefix or that of a player who is no longer connected.
+    fn may_drive(&self, sender: u16, net_id: u32, now: Instant) -> bool {
+        let drives = |id: u16| {
+            self.client(id)
+                .and_then(|c| c.last_state)
+                .is_some_and(|s| s.in_vehicle() && s.vehicle_net_id == net_id && s.seat == 0)
+        };
+        match self.vehicle_owners.get(&net_id) {
+            Some(&(owner, last)) => {
+                let silent = now.saturating_duration_since(last);
+                owner == sender
+                    || self.client(owner).is_none()
+                    || if drives(owner) {
+                        silent >= VEHICLE_OWNER_LOST
+                    } else {
+                        drives(sender) || silent >= VEHICLE_TAKEOVER_SILENCE
+                    }
+            }
+            None => {
+                let prefix = (net_id >> 16) as u16;
+                prefix == sender || !self.clients.iter().any(|c| c.id == prefix)
+            }
+        }
+    }
+
+    /// Fans out an already-encoded state datagram to all other clients that pass the optional
+    /// distance culling hook, at most as often as their distance tier allows for `stream` (unless
+    /// `urgent`), patching each recipient's `(ack, ack_bits)` into header bytes `8..14`.
+    fn relay_state_bytes(
+        &mut self,
+        sender_id: u16,
+        subject_pos: [f32; 3],
+        base_bytes: &[u8],
+        stream: u64,
+        urgent: bool,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let cfg = &self.cfg;
+        let mut out = Vec::with_capacity(self.clients.len().saturating_sub(1));
+        for other in &mut self.clients {
+            if other.id == sender_id {
+                continue;
+            }
+            if !cfg.should_relay(sender_id, other.id, subject_pos, other.pos()) {
+                continue;
+            }
+            // Recipients with no position yet get everything.
+            let gap = other.pos().map_or(Duration::ZERO, |p| cfg.state_tiers.min_interval(vec3_dist(subject_pos, p)));
+            if !urgent && other.last_state_relay.get(&stream).is_some_and(|&t| now.saturating_duration_since(t) < gap) {
+                continue;
+            }
+            other.last_state_relay.insert(stream, now);
+            let mut bytes = base_bytes.to_vec();
+            let (ack, ack_bits) = other.reliable.ack_state();
+            bytes[8..10].copy_from_slice(&ack.to_le_bytes());
+            bytes[10..14].copy_from_slice(&ack_bits.to_le_bytes());
+            out.push((other.addr, bytes));
+        }
+        out
+    }
+
+    fn on_reliable_events(
+        &mut self,
+        src: SocketAddr,
+        header: Header,
+        msg: ReliableEventsMsg,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        let now_ms = self.server_time_ms_u64(now);
+
+        let (sender_id, delivered) = {
+            let c = &mut self.clients[idx];
+            c.last_rx = now;
+            c.packets_rx += 1;
+            c.needs_reliable_ack = true;
+            let evs = c.reliable.on_receive(&header, &msg.events, now_ms);
+            Self::sync_reliable_rtt(c);
+            (c.id, evs)
+        };
+        let mut delivered = self.police_pvp_events(sender_id, delivered);
+        // Zone states come from the server only.
+        delivered.retain(|ev| !matches!(ev.payload, EventPayload::ZoneState { .. }));
+        let died = delivered.iter().any(|ev| matches!(ev.payload, EventPayload::Death { .. }));
+        // Chat commands are answered by the server, never relayed (0.5.0).
+        let extras = self.clients[idx].caps & caps::SERVER_EXTRAS != 0;
+        let (commands, delivered): (Vec<_>, Vec<_>) = delivered.into_iter().partition(|ev| {
+            extras && matches!(&ev.payload, EventPayload::Chat { text } if text.starts_with('/'))
+        });
+
+        let mut out = Vec::new();
+
+        if !delivered.is_empty() {
+            for ev in &delivered {
+                match &ev.payload {
+                    EventPayload::Loadout { weapons } => self.econ_on_loadout(sender_id, weapons, now),
+                    EventPayload::WeaponMods { weapon, keys } => self.econ_on_mods(sender_id, *weapon, keys),
+                    _ => {}
+                }
+                if let EventPayload::FriendId { id } = ev.payload {
+                    self.clients[idx].friend_id = Some(id);
+                }
+                if let EventPayload::PedLooks(ref looks) = ev.payload {
+                    let should_update = self.clients[idx]
+                        .last_looks
+                        .as_ref()
+                        .is_none_or(|prev| looks.version >= prev.version);
+                    if should_update {
+                        self.clients[idx].last_looks = Some(looks.clone());
+                    }
+                } else if let EventPayload::VehicleLooks(ref vlooks) = ev.payload
+                    && vlooks.net_id != 0
+                {
+                    let should_update = self.vehicle_looks.get(&vlooks.net_id).is_none_or(
+                        |(prev_owner, prev)| {
+                            *prev_owner != sender_id
+                                || vlooks.model != prev.model
+                                || vlooks.version >= prev.version
+                        },
+                    );
+                    if should_update {
+                        if self.vehicle_looks.len() >= MAX_CACHED_VEHICLE_LOOKS
+                            && !self.vehicle_looks.contains_key(&vlooks.net_id)
+                            && let Some(&evict_id) = self.vehicle_looks.keys().next()
+                        {
+                            self.vehicle_looks.remove(&evict_id);
+                        }
+                        self.vehicle_looks
+                            .insert(vlooks.net_id, (sender_id, vlooks.clone()));
+                    }
+                }
+            }
+            if self.host_player_id() == Some(sender_id) {
+                for ev in &delivered {
+                    if let EventPayload::World(world) = ev.payload {
+                        self.last_world = Some((sender_id, world));
+                    }
+                }
+            }
+            for i in 0..self.clients.len() {
+                if self.clients[i].id == sender_id {
+                    continue;
+                }
+                let mut enqueued_any = false;
+                for ev in &delivered {
+                    if let EventPayload::PlayerHit { victim_id, .. } = ev.payload
+                        && (self.clients[i].id != victim_id
+                            || (self.clients[i].caps & caps::PVP) == 0)
+                    {
+                        // A hit goes only to its victim, and only if it understands tag 16.
+                        continue;
+                    }
+                    if matches!(ev.payload, EventPayload::WeaponMods { .. })
+                        && (self.clients[i].caps & caps::ECONOMY) == 0
+                    {
+                        // Tag 21 only to clients that know it (0.14.0).
+                        continue;
+                    }
+                    if matches!(ev.payload, EventPayload::FriendId { .. })
+                        && (self.clients[i].caps & caps::FRIENDS) == 0
+                    {
+                        continue;
+                    }
+                    if matches!(ev.payload, EventPayload::Health { .. })
+                        && (self.clients[i].caps & caps::HEALTH) == 0
+                    {
+                        // Tag 17 only to clients that know it (0.2.0+).
+                        continue;
+                    }
+                    if matches!(ev.payload, EventPayload::PedLooks(_))
+                        && (self.clients[i].caps & caps::PED_LOOKS) == 0
+                    {
+                        // Do not send tag 14 to legacy 1.0.1 clients that did not negotiate PED_LOOKS.
+                        continue;
+                    }
+                    if matches!(ev.payload, EventPayload::VehicleLooks(_))
+                        && (self.clients[i].caps & caps::VEHICLE_LOOKS) == 0
+                    {
+                        // Do not send tag 15 to legacy 1.0.1 / pre-VEHICLE_LOOKS clients.
+                        continue;
+                    }
+                    // Stamp authoritative non-zero sender_id; per-recipient ReliableChannel
+                    // assigns monotonic per-sender event_seq starting at 0 for each recipient.
+                    self.clients[i].reliable.enqueue(sender_id, ev.payload.clone());
+                    enqueued_any = true;
+                }
+                if enqueued_any {
+                    out.extend(self.flush_reliable_for(i, now));
+                }
+            }
+        }
+
+        // Flush any due reliable packets for the sender; if none were sent, emit an immediate AckOnly.
+        out.extend(self.flush_reliable_for(idx, now));
+        if self.clients[idx].needs_reliable_ack {
+            if let Some(pkt) = self.clients[idx].reliable.poll_ack_packet(now_ms)
+                && let Ok(bytes) = pkt.encode()
+            {
+                out.push((self.clients[idx].addr, bytes));
+            }
+            self.clients[idx].needs_reliable_ack = false;
+        }
+        if died {
+            out.extend(self.duel_on_death(sender_id, now));
+        }
+        // Last: a command may kick someone and shift client indices.
+        for ev in commands {
+            if let EventPayload::Chat { text } = ev.payload {
+                out.extend(self.run_command(sender_id, &text, now));
+            }
+        }
+
+        out
+    }
+
+    fn on_entity_admit_request(
+        &mut self,
+        src: SocketAddr,
+        header: Header,
+        req: vicelink_mp_proto::EntityAdmitRequest,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        let now_ms = self.server_time_ms_u64(now);
+        let sender_id = {
+            let c = &mut self.clients[idx];
+            c.last_rx = now;
+            c.packets_rx += 1;
+            c.reliable.process_header(&header, now_ms);
+            Self::sync_reliable_rtt(c);
+            c.id
+        };
+
+        if let Some(out) = self.npc_admit(sender_id, req, now) {
+            return out;
+        }
+        let Some(admitted) = self.registry.admit(sender_id, req, now) else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::with_capacity(self.clients.len());
+        for c in &mut self.clients {
+            let payload = if c.id == sender_id {
+                admitted
+            } else {
+                EntityAdmitted { local_token: 0, ..admitted }
+            };
+            let hdr = c.reliable.build_header(PacketType::EntityAdmitted, now_ms);
+            c.needs_reliable_ack = false;
+            let pkt = Packet { header: hdr, payload: Payload::EntityAdmitted(payload) };
+            if let Ok(bytes) = pkt.encode() {
+                out.push((c.addr, bytes));
+            }
+        }
+        out
+    }
+
+    fn on_entity_state(
+        &mut self,
+        src: SocketAddr,
+        header: Header,
+        msg: EntityStateMsg,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(idx) = self.client_by_addr(src) else { return Vec::new() };
+        let now_ms = self.server_time_ms_u64(now);
+        let sender_id = {
+            let c = &mut self.clients[idx];
+            c.last_rx = now;
+            c.packets_rx += 1;
+            c.reliable.process_header(&header, now_ms);
+            Self::sync_reliable_rtt(c);
+            c.id
+        };
+
+        let (peds, accepted): (Vec<_>, Vec<_>) = self
+            .registry
+            .update_states(sender_id, &msg, now)
+            .into_iter()
+            .partition(|e| e.state.kind() == vicelink_mp_proto::EntityKind::Ped);
+        let ped_out = self.npc_relay_states(sender_id, header, peds);
+        if accepted.is_empty() {
+            return ped_out;
+        }
+        let relay = EntityStateMsg { entries: accepted };
+        let base_pkt = Packet {
+            header: Header::new(PacketType::EntityState, header.seq, 0, 0, header.timestamp_ms),
+            payload: Payload::EntityState(relay),
+        };
+        let Ok(base_bytes) = base_pkt.encode() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(self.clients.len().saturating_sub(1));
+        for other in &self.clients {
+            if other.id == sender_id {
+                continue;
+            }
+            let mut bytes = base_bytes.clone();
+            let (ack, ack_bits) = other.reliable.ack_state();
+            bytes[8..10].copy_from_slice(&ack.to_le_bytes());
+            bytes[10..14].copy_from_slice(&ack_bits.to_le_bytes());
+            out.push((other.addr, bytes));
+        }
+        out.extend(ped_out);
+        out
+    }
+
+    fn flush_reliable_for(&mut self, idx: usize, now: Instant) -> Vec<Datagram> {
+        let now_ms = self.server_time_ms_u64(now);
+        let c = &mut self.clients[idx];
+        let pkts = c.reliable.poll_send(now_ms);
+        if !pkts.is_empty() {
+            c.needs_reliable_ack = false;
+        }
+        let addr = c.addr;
+        pkts.into_iter()
+            .filter_map(|p| p.encode().ok().map(|b| (addr, b)))
+            .collect()
+    }
+
+    /// Removes client `idx`, broadcasts a reliable `PlayerLeft` event, and transfers/despawns
+    /// any traffic entities owned by that player.
+    fn remove_client(&mut self, idx: usize, reason: ByeReason, now: Instant) -> Vec<Datagram> {
+        let leaving = self.clients.remove(idx);
+        self.last_signal.remove(&leaving.id);
+        if self.duo_rules.is_some_and(|(sid, _)|sid==leaving.id) {self.duo_rules=None;}
+        if self.last_world.is_some_and(|(sid, _)| sid == leaving.id) {
+            self.last_world = None;
+        }
+        self.vehicle_looks.retain(|_, (owner, _)| *owner != leaving.id);
+        self.vehicle_owners.retain(|_, (owner, _)| *owner != leaving.id);
+        let now_ms = self.server_time_ms_u64(now);
+
+        self.cfg.logger.info(format!(
+            "Player '{}' (id={}) left ({reason:?}). {}/{} players.",
+            leaving.name,
+            leaving.id,
+            self.clients.len(),
+            self.cfg.max_players
+        ));
+
+        let mut out = Vec::new();
+        let leave_ev = encode_player_left(leaving.id, &leaving.name, reason);
+        for i in 0..self.clients.len() {
+            self.clients[i].last_pose_relay.remove(&leaving.id);
+            self.clients[i].last_state_relay.remove(&u64::from(leaving.id));
+            self.clients[i].reliable.forget_sender(leaving.id);
+            self.clients[i].reliable.enqueue(0, leave_ev.clone());
+            out.extend(self.flush_reliable_for(i, now));
+        }
+
+        out.extend(self.npc_on_leave(leaving.id, now));
+        // Transfer or despawn traffic entities owned by the departing player.
+        let remaining: Vec<(u16, Option<[f32; 3]>)> =
+            self.clients.iter().map(|c| (c.id, c.pos())).collect();
+        let outcome = self.registry.on_player_leave(leaving.id, &remaining);
+        for change in outcome.owner_changes {
+            for c in &mut self.clients {
+                let hdr = c
+                    .reliable
+                    .build_header(PacketType::EntityOwnerChange, now_ms);
+                c.needs_reliable_ack = false;
+                let pkt = Packet { header: hdr, payload: Payload::EntityOwnerChange(change) };
+                if let Ok(bytes) = pkt.encode() {
+                    out.push((c.addr, bytes));
+                }
+            }
+        }
+        for despawn in outcome.despawns {
+            for c in &mut self.clients {
+                let hdr = c.reliable.build_header(PacketType::EntityDespawn, now_ms);
+                c.needs_reliable_ack = false;
+                let pkt = Packet { header: hdr, payload: Payload::EntityDespawn(despawn) };
+                if let Ok(bytes) = pkt.encode() {
+                    out.push((c.addr, bytes));
+                }
+            }
+        }
+        out.extend(self.duel_on_leave(leaving.id, &leaving.name, now));
+
+        out
+    }
+
+    /// Kicks a connected player by `player_id` with an optional message.
+    /// Returns outbound datagrams (Refuse + Bye to the kicked client, plus leave/ownership updates
+    /// to remaining clients).
+    pub fn kick(
+        &mut self,
+        player_id: u16,
+        reason: Option<&str>,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(idx) = self.clients.iter().position(|c| c.id == player_id) else {
+            return Vec::new();
+        };
+        let now_ms = self.server_time_ms_u64(now);
+        let addr = self.clients[idx].addr;
+        let msg = truncate_utf8(reason.unwrap_or(""), MAX_REASON_BYTES);
+
+        let mut out = Vec::new();
+        let refuse_hdr = self.clients[idx]
+            .reliable
+            .build_header(PacketType::Refuse, now_ms);
+        if let Ok(bytes) = (Packet {
+            header: refuse_hdr,
+            payload: Payload::Refuse(Refuse { reason: RefuseReason::Kicked, message: msg }),
+        })
+        .encode()
+        {
+            out.push((addr, bytes));
+        }
+
+        let bye_hdr = self.clients[idx]
+            .reliable
+            .build_header(PacketType::Bye, now_ms);
+        if let Ok(bytes) = (Packet {
+            header: bye_hdr,
+            payload: Payload::Bye(Bye { reason: ByeReason::Kicked, session_token: 0 }),
+        })
+        .encode()
+        {
+            out.push((addr, bytes));
+        }
+
+        out.extend(self.remove_client(idx, ByeReason::Kicked, now));
+        out
+    }
+
+    /// Kicks a connected player by case-insensitive display name.
+    pub fn kick_by_name(
+        &mut self,
+        name: &str,
+        reason: Option<&str>,
+        now: Instant,
+    ) -> Vec<Datagram> {
+        let Some(id) = self
+            .clients
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+            .map(|c| c.id)
+        else {
+            return Vec::new();
+        };
+        self.kick(id, reason, now)
+    }
+
+    /// Runs periodic maintenance:
+    /// - disconnects clients silent for `>= cfg.timeout` (default 10 s);
+    /// - resends unacknowledged reliable events whose RTO expired;
+    /// - sends periodic `PING` probes for server-side RTT measurement;
+    /// - broadcasts the compact roster `(id, name, ping_ms)` about once a second.
+    ///
+    /// Note: `PlayerState` and `VehicleState` are NEVER queued or held for `tick()`.
+    pub fn tick(&mut self, now: Instant) -> Vec<Datagram> {
+        let mut out = self.finish_account_checks(now);
+        out.extend(self.econ_tick(now));
+        out.extend(self.duel_tick(now));
+        out.extend(self.npc_tick(now));
+        out.extend(self.restart_tick(now));
+        let now_ms = self.server_time_ms_u64(now);
+
+        // 1. Check client timeouts.
+        let timed_out_ids: Vec<u16> = self
+            .clients
+            .iter()
+            .filter(|c| now.saturating_duration_since(c.last_rx) >= self.cfg.timeout)
+            .map(|c| c.id)
+            .collect();
+        for pid in timed_out_ids {
+            if let Some(idx) = self.clients.iter().position(|c| c.id == pid) {
+                let addr = self.clients[idx].addr;
+                let hdr = self.clients[idx]
+                    .reliable
+                    .build_header(PacketType::Bye, now_ms);
+                if let Ok(bytes) = (Packet {
+                    header: hdr,
+                    payload: Payload::Bye(Bye { reason: ByeReason::Timeout, session_token: 0 }),
+                })
+                .encode()
+                {
+                    out.push((addr, bytes));
+                }
+                out.extend(self.remove_client(idx, ByeReason::Timeout, now));
+            }
+        }
+
+        // 2. Send periodic PING probes to measure per-client RTT.
+        for i in 0..self.clients.len() {
+            if now >= self.clients[i].next_ping_at
+                && let Some(d) = self.send_ping_to(i, now)
+            {
+                out.push(d);
+            }
+        }
+
+        // 3. Broadcast compact roster roughly once per second.
+        if !self.clients.is_empty() && now >= self.next_roster_at {
+            self.next_roster_at = now + self.cfg.roster_interval;
+            self.roster_generation = self.roster_generation.wrapping_add(1);
+            let roster = self.roster();
+            let payloads = encode_roster_events(self.roster_generation, &roster);
+            for i in 0..self.clients.len() {
+                for p in &payloads {
+                    self.clients[i].reliable.enqueue(0, p.clone());
+                }
+            }
+        }
+
+        // 4. Flush due reliable events (new roster entries + retransmissions under packet loss).
+        for i in 0..self.clients.len() {
+            out.extend(self.flush_reliable_for(i, now));
+        }
+
+        // 5. Forget relay slots of vehicles nobody drives any more.
+        for c in &mut self.clients {
+            if c.last_state_relay.len() > 256 {
+                c.last_state_relay.retain(|_, &mut t| now.saturating_duration_since(t) < Duration::from_secs(10));
+            }
+        }
+
+        // 6. Prune stale refusal timestamps occasionally.
+        if self.refused_at.len() > 256 {
+            self.refused_at
+                .retain(|_, &mut t| now.saturating_duration_since(t) < Duration::from_secs(60));
+        }
+
+        out
+    }
+
+    /// Notifies all connected clients of server shutdown and clears session state.
+    pub fn stop_all(&mut self, now: Instant) -> Vec<Datagram> {
+        let now_ms = self.server_time_ms_u64(now);
+        let mut out = Vec::with_capacity(self.clients.len());
+        for c in &mut self.clients {
+            let hdr = c.reliable.build_header(PacketType::Bye, now_ms);
+            let pkt = Packet {
+                header: hdr,
+                payload: Payload::Bye(Bye {
+                    reason: ByeReason::ServerShutdown,
+                    session_token: 0,
+                }),
+            };
+            if let Ok(bytes) = pkt.encode() {
+                out.push((c.addr, bytes));
+            }
+        }
+        self.clients.clear();
+        self.registry.clear();
+        self.zones = npc::Zones::default();
+        self.duo_rules = None;
+        self.last_signal.clear();
+        self.last_world = None;
+        self.vehicle_looks.clear();
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_events::{SessionEvent, decode_session_event};
+    use vicelink_mp_proto::{EventPayload, caps};
+
+    fn addr(n: u8) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 30_000 + u16::from(n)))
+    }
+
+    fn decode_for(out: &[Datagram], target: SocketAddr) -> Vec<Packet> {
+        out.iter()
+            .filter(|(a, _)| *a == target)
+            .filter_map(|(_, b)| Packet::decode(b).ok())
+            .collect()
+    }
+
+    fn hello_bytes(nonce: u32, name: &str) -> Vec<u8> {
+        Packet::new(
+            1,
+            0,
+            0,
+            10,
+            Payload::Hello(Hello {
+                nonce,
+                mp_version: MP_VERSION.into(),
+                player_name: name.into(),
+                caps: caps::ALL_V3,
+                password: String::new(),
+            }),
+        )
+        .encode()
+        .unwrap()
+    }
+
+    #[test]
+    fn duplicate_names_are_uniquified_and_first_player_becomes_host() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+
+        let _ = srv.on_datagram(addr(1), &hello_bytes(10, "Alice"), t0);
+        let out2 = srv.on_datagram(addr(2), &hello_bytes(20, "Alice"), t0 + Duration::from_millis(5));
+        let _ = srv.on_datagram(addr(3), &hello_bytes(30, "alice"), t0 + Duration::from_millis(10));
+
+        assert_eq!(srv.clients.len(), 3);
+        assert_eq!(srv.clients[0].name, "Alice");
+        assert_eq!(srv.clients[1].name, "Alice (2)");
+        assert_eq!(srv.clients[2].name, "alice (3)");
+        assert_eq!(srv.host_name(), "Alice");
+
+        let welcome2 = decode_for(&out2, addr(2))
+            .into_iter()
+            .find_map(|p| match p.payload {
+                Payload::Welcome(w) => Some(w),
+                _ => None,
+            })
+            .expect("welcome for player 2");
+        assert_eq!(welcome2.host_player_name, "Alice");
+    }
+
+    #[test]
+    fn kick_api_disconnects_client_and_broadcasts_leave() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Host"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "Guest"), t0);
+        let guest_id = srv.clients[1].id;
+
+        let out = srv.kick(guest_id, Some("behaving badly"), t0 + Duration::from_millis(50));
+        assert_eq!(srv.clients.len(), 1);
+
+        let guest_pkts = decode_for(&out, addr(2));
+        assert!(guest_pkts.iter().any(|p| matches!(
+            &p.payload,
+            Payload::Refuse(Refuse { reason: RefuseReason::Kicked, message }) if message == "behaving badly"
+        )));
+        assert!(guest_pkts.iter().any(|p| matches!(
+            &p.payload,
+            Payload::Bye(Bye { reason: ByeReason::Kicked, .. })
+        )));
+
+        let host_events: Vec<SessionEvent> = decode_for(&out, addr(1))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|ev| decode_session_event(&ev))
+            .collect();
+        assert!(host_events.contains(&SessionEvent::PlayerLeft {
+            player_id: guest_id,
+            name: "Guest".into(),
+            reason: ByeReason::Kicked,
+        }));
+    }
+
+    #[test]
+    fn vehicle_state_requires_ownership_and_allows_takeover_after_silence() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Alice"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "Bob"), t0);
+        let _ = srv.on_datagram(addr(3), &hello_bytes(3, "Eve"), t0);
+        let (alice, bob) = (srv.clients[0].id, srv.clients[1].id);
+        let car = (u32::from(alice) << 16) | 1;
+        let send = |srv: &mut Server, from: u8, seq: u16, net_id: u32, at: Instant| {
+            let pkt = Packet {
+                header: Header::new(PacketType::VehicleState, seq, 0, 0, 0),
+                payload: Payload::VehicleState(VehicleState { net_id, ..VehicleState::default() }),
+            };
+            srv.on_datagram(addr(from), &pkt.encode().unwrap(), at)
+        };
+
+        // Eve cannot claim a new vehicle id under Alice's prefix.
+        assert!(send(&mut srv, 3, 1, car, t0).is_empty());
+        // Alice drives her own car; relayed to Bob and Eve.
+        assert_eq!(send(&mut srv, 1, 1, car, t0).len(), 2);
+        // Eve cannot hijack while Alice is still sending.
+        let t1 = t0 + Duration::from_millis(100);
+        assert!(send(&mut srv, 3, 2, car, t1).is_empty());
+        // Bob takes over once Alice has been quiet long enough.
+        let t2 = t0 + VEHICLE_TAKEOVER_SILENCE;
+        assert_eq!(send(&mut srv, 2, 1, car, t2).len(), 2);
+        assert_eq!(srv.vehicle_owners.get(&car).map(|o| o.0), Some(bob));
+        // Now Alice is the one who must wait.
+        assert!(send(&mut srv, 1, 2, car, t2 + Duration::from_millis(50)).is_empty());
+    }
+
+    #[test]
+    fn vehicle_hand_off_follows_the_driver_seat_without_ping_pong() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Alice"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "Bob"), t0);
+        let (alice, bob) = (srv.clients[0].id, srv.clients[1].id);
+        let car = (u32::from(alice) << 16) | 1;
+        let mut seq = [0u16; 3];
+        let mut veh = |srv: &mut Server, from: u8, at: Instant| {
+            seq[usize::from(from)] += 1;
+            let pkt = Packet::new(seq[usize::from(from)], 0, 0, 0, Payload::VehicleState(VehicleState { net_id: car, ..VehicleState::default() }));
+            !srv.on_datagram(addr(from), &pkt.encode().unwrap(), at).is_empty()
+        };
+        let seat = |srv: &mut Server, from: u8, s: u16, in_car: bool, at: Instant| {
+            let state = if in_car {
+                PlayerState { flags: vicelink_mp_proto::pflag::IN_VEHICLE, vehicle_net_id: car, seat: 0, ..PlayerState::default() }
+            } else {
+                PlayerState { flags: vicelink_mp_proto::pflag::ON_FOOT, ..PlayerState::default() }
+            };
+            let pkt = Packet::new(s, 0, 0, 0, Payload::PlayerState(PlayerStateMsg { player_id: 0, state }));
+            let _ = srv.on_datagram(addr(from), &pkt.encode().unwrap(), at);
+        };
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        seat(&mut srv, 1, 100, true, t0);
+        seat(&mut srv, 2, 100, false, t0);
+        assert!(veh(&mut srv, 1, t0));
+        // Alice still at the wheel but stalled 1 s (tunnel): Bob cannot grab it.
+        assert!(!veh(&mut srv, 2, ms(1_000)));
+        assert!(veh(&mut srv, 1, ms(1_100)), "Alice's burst still counts");
+        // Alice gets out, Bob gets in: the car is Bob's at once, even with Alice's
+        // post-exit updates still coming every 250 ms.
+        seat(&mut srv, 1, 101, false, ms(1_200));
+        assert!(veh(&mut srv, 1, ms(1_250)), "post-exit update, nobody else drives yet");
+        seat(&mut srv, 2, 101, true, ms(1_300));
+        assert!(veh(&mut srv, 2, ms(1_310)));
+        assert_eq!(srv.vehicle_owners.get(&car).map(|o| o.0), Some(bob));
+        // Alice's next post-exit update and a Bob stall do not hand it back.
+        assert!(!veh(&mut srv, 1, ms(1_500)));
+        assert!(!veh(&mut srv, 1, ms(2_500)), "Bob silent 1.2 s but still in the seat");
+        assert!(veh(&mut srv, 2, ms(2_600)));
+        // Bob gone silent for good while seated: after VEHICLE_OWNER_LOST anyone may take it.
+        assert!(veh(&mut srv, 1, ms(2_600) + VEHICLE_OWNER_LOST));
+    }
+
+    #[test]
+    fn pvp_hits_reach_only_the_victim_and_only_when_host_enables_pvp() {
+        use vicelink_mp_proto::ReliableEvent;
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Host"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "Bob"), t0);
+        let _ = srv.on_datagram(addr(3), &hello_bytes(3, "Carol"), t0);
+        let (host, bob, carol) = (srv.clients[0].id, srv.clients[1].id, srv.clients[2].id);
+        let mut seqs = HashMap::<u8, u16>::new();
+        let mut send = |srv: &mut Server, from: u8, sender: u16, payload: EventPayload| {
+            let s = seqs.entry(from).or_insert(0);
+            let pkt = Packet::new(
+                *s + 1,
+                0,
+                0,
+                0,
+                Payload::ReliableEvents(ReliableEventsMsg {
+                    events: vec![ReliableEvent { event_seq: *s, sender_id: sender, payload }],
+                }),
+            );
+            *s += 1;
+            srv.on_datagram(addr(from), &pkt.encode().unwrap(), t0)
+        };
+        let events_for = |out: &[Datagram], to: u8| -> Vec<EventPayload> {
+            decode_for(out, addr(to))
+                .into_iter()
+                .filter_map(|p| match p.payload {
+                    Payload::ReliableEvents(m) => Some(m.events),
+                    _ => None,
+                })
+                .flatten()
+                .map(|e| e.payload)
+                .collect()
+        };
+        let hit = EventPayload::PlayerHit { victim_id: carol, damage: 40, weapon_hash: 7 };
+        let death = EventPayload::Death { pos: [1.0, 2.0, 3.0], killer_id: bob, weapon_hash: 7 };
+
+        // PvP off (no host World yet): the hit is dropped and the death loses its killer.
+        let out = send(&mut srv, 2, bob, hit.clone());
+        assert!(events_for(&out, 3).is_empty() && events_for(&out, 1).is_empty());
+        let out = send(&mut srv, 3, carol, death.clone());
+        assert!(events_for(&out, 1).contains(&EventPayload::Death {
+            pos: [1.0, 2.0, 3.0],
+            killer_id: 0,
+            weapon_hash: 7
+        }));
+
+        // Host turns PvP on.
+        let world = WorldState { flags: wflag::PVP, ..WorldState::default() };
+        let _ = send(&mut srv, 1, host, EventPayload::World(world));
+        assert!(srv.pvp_enabled());
+
+        // The hit now reaches Carol only; a death keeps its killer.
+        let out = send(&mut srv, 2, bob, hit.clone());
+        assert_eq!(events_for(&out, 3), vec![hit]);
+        assert!(events_for(&out, 1).is_empty());
+        let out = send(&mut srv, 3, carol, death.clone());
+        assert!(events_for(&out, 2).contains(&death));
+
+        // A player cannot hit themselves or someone who is not connected.
+        let out = send(&mut srv, 2, bob, EventPayload::PlayerHit { victim_id: bob, damage: 5, weapon_hash: 0 });
+        assert!(events_for(&out, 1).is_empty() && events_for(&out, 3).is_empty());
+        let out = send(&mut srv, 2, bob, EventPayload::PlayerHit { victim_id: 999, damage: 5, weapon_hash: 0 });
+        assert!(events_for(&out, 1).is_empty() && events_for(&out, 3).is_empty());
+    }
+
+    #[test]
+    fn password_server_refuses_wrong_or_missing_password() {
+        let t0 = Instant::now();
+        let cfg = Config { password: "pw1".into(), ..Config::default() };
+        let mut srv = Server::new(cfg, t0);
+        let hello = |nonce, pw: &str| {
+            Packet::new(1, 0, 0, 10, Payload::Hello(Hello {
+                nonce,
+                mp_version: MP_VERSION.into(),
+                player_name: format!("P{nonce}"),
+                caps: caps::ALL_V3,
+                password: pw.into(),
+            }))
+            .encode()
+            .unwrap()
+        };
+        let _ = srv.on_datagram(addr(1), &hello(1, ""), t0);
+        let _ = srv.on_datagram(addr(2), &hello(2, "nope"), t0);
+        assert!(srv.clients.is_empty());
+        let _ = srv.on_datagram(addr(3), &hello(3, "pw1"), t0);
+        assert_eq!(srv.clients.len(), 1);
+        // Open servers ignore a password sent anyway.
+        let mut open = Server::new(Config::default(), t0);
+        let _ = open.on_datagram(addr(4), &hello(4, "whatever"), t0);
+        assert_eq!(open.clients.len(), 1);
+    }
+
+    #[test]
+    fn bye_from_other_address_cannot_disconnect_player() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Host"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "Guest"), t0);
+        let token = srv.clients[1].session_token;
+        assert_ne!(token, srv.clients[0].session_token);
+        let bye = |tok| {
+            Packet {
+                header: Header::new(PacketType::Bye, 1, 0, 0, 0),
+                payload: Payload::Bye(Bye { reason: ByeReason::Leaving, session_token: tok }),
+            }
+            .encode()
+            .unwrap()
+        };
+
+        // Attacker knows the guest's token but sends from its own address.
+        let _ = srv.on_datagram(addr(9), &bye(token), t0);
+        assert_eq!(srv.clients.len(), 2);
+
+        // Right address with a wrong token is ignored too.
+        let _ = srv.on_datagram(addr(2), &bye(token ^ 1), t0);
+        assert_eq!(srv.clients.len(), 2);
+
+        let _ = srv.on_datagram(addr(2), &bye(token), t0);
+        assert_eq!(srv.clients.len(), 1);
+    }
+
+    #[test]
+    fn kick_sends_bye_kicked_clears_roster_and_allows_rejoin() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Host"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "Guest"), t0 + Duration::from_millis(5));
+        let guest_id = srv.clients[1].id;
+        assert_eq!(srv.roster().len(), 2);
+
+        let reason = "You were kicked by the host.";
+        let out = srv.kick(guest_id, Some(reason), t0 + Duration::from_millis(50));
+        assert_eq!(srv.clients.len(), 1);
+        assert!(srv.roster().iter().all(|e| e.player_id != guest_id));
+
+        let guest_pkts = decode_for(&out, addr(2));
+        assert!(guest_pkts.iter().any(|p| matches!(
+            &p.payload,
+            Payload::Refuse(Refuse { reason: RefuseReason::Kicked, message }) if message == reason
+        )));
+        assert!(guest_pkts.iter().any(|p| matches!(
+            &p.payload,
+            Payload::Bye(Bye { reason: ByeReason::Kicked, .. })
+        )));
+
+        // Kicked player is not banned and can rejoin cleanly with a new HELLO.
+        let rejoin_out =
+            srv.on_datagram(addr(2), &hello_bytes(3, "Guest"), t0 + Duration::from_millis(200));
+        let rejoined_welcome = decode_for(&rejoin_out, addr(2))
+            .into_iter()
+            .find_map(|p| match p.payload {
+                Payload::Welcome(w) => Some(w),
+                _ => None,
+            })
+            .expect("kicked player must be allowed to rejoin");
+        assert_eq!(srv.clients.len(), 2);
+        assert!(srv.roster().iter().any(|e| e.player_id == rejoined_welcome.player_id && e.name == "Guest"));
+    }
+
+    #[test]
+    fn require_character_kicks_story_characters_after_grace_only() {
+        let state = |seq: u16, model: u64| {
+            Packet::new(seq, 0, 0, 20, Payload::PlayerState(PlayerStateMsg {
+                player_id: 0,
+                state: PlayerState { model_hash: model, ..PlayerState::default() },
+            }))
+            .encode()
+            .unwrap()
+        };
+        for require in [false, true] {
+            let t0 = Instant::now();
+            let mut cfg = Config::default();
+            cfg.require_character = require;
+            let mut srv = Server::new(cfg, t0);
+            let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Host"), t0);
+            let _ = srv.on_datagram(addr(2), &hello_bytes(2, "Lucia"), t0);
+            let _ = srv.on_datagram(addr(2), &state(1, STORY_MODELS[0]), t0 + Duration::from_secs(1));
+            let _ = srv.on_datagram(addr(2), &state(2, STORY_MODELS[0]), t0 + Duration::from_secs(60));
+            assert_eq!(srv.clients.len(), 2, "inside the grace time");
+            let _ = srv.on_datagram(addr(2), &state(3, STORY_MODELS[1]), t0 + Duration::from_secs(122));
+            assert_eq!(srv.clients.len(), if require { 1 } else { 2 });
+        }
+        // An MP character resets the clock.
+        let t0 = Instant::now();
+        let mut cfg = Config::default();
+        cfg.require_character = true;
+        let mut srv = Server::new(cfg, t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "P"), t0);
+        let _ = srv.on_datagram(addr(2), &state(1, STORY_MODELS[0]), t0);
+        let _ = srv.on_datagram(addr(2), &state(2, 0x1234), t0 + Duration::from_secs(100));
+        let _ = srv.on_datagram(addr(2), &state(3, STORY_MODELS[0]), t0 + Duration::from_secs(130));
+        assert_eq!(srv.clients.len(), 1);
+    }
+
+    #[test]
+    fn coop_gives_each_story_character_to_one_player() {
+        let state = |seq: u16, model: u64| {
+            Packet::new(seq, 0, 0, 20, Payload::PlayerState(PlayerStateMsg {
+                player_id: 0,
+                state: PlayerState { model_hash: model, ..PlayerState::default() },
+            }))
+            .encode()
+            .unwrap()
+        };
+        let (lucia, jason) = (STORY_MODELS[0], STORY_MODELS[1]);
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config { coop: true, require_character: true, ..Config::default() }, t0);
+        for n in 1..=4 {
+            let _ = srv.on_datagram(addr(n), &hello_bytes(u32::from(n), &format!("P{n}")), t0);
+        }
+        assert!(srv.clients.iter().all(|c| c.caps & caps::COOP != 0 && c.caps & caps::NPC_SYNC != 0));
+        let _ = srv.on_datagram(addr(1), &state(1, jason), t0);
+        let _ = srv.on_datagram(addr(2), &state(1, lucia), t0);
+        let _ = srv.on_datagram(addr(3), &state(1, jason), t0);
+        let _ = srv.on_datagram(addr(4), &state(1, 0x1234), t0);
+        assert_eq!(srv.clients[0].story_claim, Some(jason));
+        assert_eq!(srv.clients[1].story_claim, Some(lucia));
+        assert!(srv.clients[2].story_claim.is_none() && srv.clients[2].story_taken_since.is_some());
+        // No partner reported (or chapter 1, only Jason): a helper with their own character at once.
+        assert!(srv.clients[2].coop_helper_sent);
+        // Story characters stay past the old 2-minute rule; only the second Jason goes.
+        let late = t0 + STORY_CHARACTER_GRACE + Duration::from_secs(1);
+        for n in 1..=3 {
+            let _ = srv.on_datagram(addr(n), &state(2, if n == 2 { lucia } else { jason }), late);
+        }
+        assert_eq!(srv.clients.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["P1", "P2", "P4"]);
+        // Jason's player picks someone else: Jason is free for the next one.
+        let _ = srv.on_datagram(addr(1), &state(3, 0x5678), late);
+        let _ = srv.on_datagram(addr(4), &state(2, jason), late);
+        assert_eq!(srv.clients[2].story_claim, Some(jason));
+        // P2 (Lucia) starts a mission that switches them to Jason: no warning, no kick.
+        let _ = srv.run_command(srv.clients[1].id, "/coopstory 1 0 abc", late);
+        assert_eq!(srv.clients[1].coop_story, (true, false, 0xabc));
+        let much_later = late + STORY_CHARACTER_GRACE * 2;
+        let _ = srv.on_datagram(addr(2), &state(2, jason), late);
+        let _ = srv.on_datagram(addr(2), &state(3, jason), much_later);
+        assert_eq!(srv.clients.len(), 3);
+        assert!(srv.clients[1].story_taken_since.is_none());
+        // Without coop nothing changes: no claims, no COOP cap.
+        let mut plain = Server::new(Config::default(), t0);
+        let _ = plain.on_datagram(addr(1), &hello_bytes(1, "A"), t0);
+        let _ = plain.on_datagram(addr(1), &state(1, jason), t0);
+        assert!(plain.clients[0].story_claim.is_none() && plain.clients[0].caps & caps::COOP == 0);
+    }
+
+    #[test]
+    fn coop_second_jason_switches_to_a_free_lucia_or_helps() {
+        let state = |seq: u16, model: u64| {
+            Packet::new(seq, 0, 0, 20, Payload::PlayerState(PlayerStateMsg {
+                player_id: 0,
+                state: PlayerState { model_hash: model, ..PlayerState::default() },
+            }))
+            .encode()
+            .unwrap()
+        };
+        let jason = STORY_MODELS[1];
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config { coop: true, ..Config::default() }, t0);
+        for n in 1..=3 {
+            let _ = srv.on_datagram(addr(n), &hello_bytes(u32::from(n), &format!("P{n}")), t0);
+        }
+        let _ = srv.on_datagram(addr(1), &state(1, jason), t0);
+        // P2's save has Lucia (chapter 3): told to switch, not a helper yet.
+        let _ = srv.run_command(srv.clients[1].id, "/coopstory 0 0 0 a1b2c3d4", t0);
+        assert_eq!(srv.clients[1].coop_partner, Some(0xa1b2_c3d4));
+        let _ = srv.on_datagram(addr(2), &state(1, jason), t0);
+        assert!(srv.clients[1].story_taken_since.is_some() && !srv.clients[1].coop_helper_sent);
+        let _ = srv.on_datagram(addr(2), &state(2, jason), t0 + COOP_SWITCH_WAIT);
+        assert!(srv.clients[1].coop_helper_sent, "did not switch in time: helps with their own character");
+        // P3's save has only Jason (chapter 1): a helper at once.
+        let _ = srv.run_command(srv.clients[2].id, "/coopstory 0 0 0 0", t0);
+        assert_eq!(srv.clients[2].coop_partner, Some(0));
+        let _ = srv.on_datagram(addr(3), &state(1, jason), t0);
+        assert!(srv.clients[2].coop_helper_sent);
+        // Their own character: claim and flags clear.
+        let _ = srv.on_datagram(addr(3), &state(2, 0x1234), t0 + Duration::from_secs(5));
+        assert!(srv.clients[2].story_taken_since.is_none() && !srv.clients[2].coop_helper_sent);
+        assert_eq!(srv.clients.len(), 3, "nobody kicked");
+    }
+
+    #[test]
+    fn duo_two_peers_rules_ready_and_late_join() {
+        let t=Instant::now();
+        let mut srv=Server::new(Config{coop:true,max_players:2,..Default::default()},t);
+        let _=srv.on_datagram(addr(1),&hello_bytes(1,"Host"),t);
+        let a=srv.clients[0].id;
+        let _=srv.run_command(a,"/coopstory 1 0 af4",t);
+        assert!(srv.run_command(a,"/duorules 2050",t).is_empty());
+        let joined=srv.on_datagram(addr(2),&hello_bytes(2,"Friend"),t);
+        let b=srv.clients[1].id;
+        let has=|dat:&[Datagram],n:u8,v:SessionEvent|events_for(dat,addr(n)).iter().filter_map(decode_session_event).any(|x|x==v);
+        assert!(has(&joined,2,SessionEvent::DuoRules{value:2050}));
+        assert!(has(&joined,2,SessionEvent::CoopStory{player:a,mission:true,cutscene:false,hash:0xaf4}));
+        assert!(srv.run_command(b,"/duorules 99",t).is_empty());
+        assert!(srv.run_command(a,"/duorules 16384",t).is_empty());
+        assert_eq!(srv.duo_rules,Some((a,2050)));
+        let changed=srv.run_command(a,"/duorules 1800",t);
+        assert!(has(&changed,2,SessionEvent::DuoRules{value:1800}));
+        let sent=srv.run_command(b,"/duoready 1",t);
+        assert!(has(&sent,1,SessionEvent::DuoReady{player:b,ready:true}));
+        assert!(!has(&sent,2,SessionEvent::DuoReady{player:b,ready:true}));
+        assert!(srv.run_command(b,"/duoready 1 1",t).is_empty());
+        srv.cfg.coop=false;
+        assert!(srv.run_command(a,"/duorules 300",t).is_empty());
+    }
+
+    #[test]
+    fn duo_signal_broadcast_is_scoped_validated_and_rate_limited(){
+        let t=Instant::now();
+        let mut srv=Server::new(Config{coop:true,max_players:2,..Default::default()},t);
+        let _=srv.on_datagram(addr(1),&hello_bytes(1,"Host"),t);
+        let _=srv.on_datagram(addr(2),&hello_bytes(2,"Guest"),t);
+        let id=srv.clients[1].id;
+        for bad in ["0,0,0","1,0,1,1","1,2,-9900","3270000,1,2","NaN,2,2","1:12,33,20"]{
+            assert!(srv.run_command(id,&format!("/duoping {bad}"),t).is_empty());
+        }
+        let dat=srv.run_command(id,"/duoping 100,-120,25",t);
+        for n in [1,2]{
+            assert!(events_for(&dat,addr(n)).iter().filter_map(decode_session_event).any(|e|e==SessionEvent::DuoPin{player:id,point:Some([100,-120,25])}));
+        }
+        assert!(srv.run_command(id,"/duoping 100,-120,150",t).is_empty());
+        let later=t+Duration::from_secs(2);
+        let dat=srv.run_command(id,"/duoping off",later);
+        assert!(events_for(&dat,addr(1)).iter().filter_map(decode_session_event).any(|e|e==SessionEvent::DuoPin{player:id,point:None}));
+        srv.cfg.coop=false;
+        assert!(srv.run_command(id,"/duoping 10,20,20",later+Duration::from_secs(2)).is_empty());
+    }
+    #[test]
+    fn duo_free_mode_does_not_join_shared_story_events(){
+        let t=Instant::now();let mut srv=Server::new(Config{coop:true,..Default::default()},t);
+        for n in 1..=2{let _=srv.on_datagram(addr(n),&hello_bytes(n.into(),&format!("P{n}")),t);}
+        let id=srv.clients[0].id;let other=srv.clients[1].id;
+        let dat=srv.run_command(id,"/duorules 8192",t);
+        assert!(events_for(&dat,addr(2)).iter().filter_map(decode_session_event).any(|e|e==SessionEvent::DuoRules{value:8192}));
+        assert!(srv.run_command(other,"/coopstory 1 1 001",t).is_empty());
+        assert_eq!(srv.clients[1].coop_story,(false,false,0));
+        assert!(srv.run_command(other,"/duorules 0",t).is_empty());
+        assert_eq!(srv.duo_rules,Some((id,8192)));
+    }
+    #[test]
+    fn coop_cutscene_waits_for_everyone_and_skips_by_vote() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config { coop: true, ..Config::default() }, t0);
+        for n in 1..=3 {
+            let _ = srv.on_datagram(addr(n), &hello_bytes(u32::from(n), &format!("P{n}")), t0);
+        }
+        let (a, b) = (srv.clients[0].id, srv.clients[1].id);
+        let has = |out: &[Datagram], n: u8, ev: SessionEvent| events_for(out, addr(n)).iter().filter_map(decode_session_event).any(|e| e == ev);
+        let _ = srv.run_command(a, "/coopstory 1 0 1", t0);
+        let _ = srv.run_command(b, "/coopstory 1 0 2", t0);
+        // A reaches scene 1 first: nobody released until B gets there too.
+        let out = srv.run_command(a, "/coopscene 1", t0);
+        assert!(!has(&out, 1, SessionEvent::CoopRelease { scene: 1 }));
+        let out = srv.run_command(b, "/coopscene 1", t0);
+        assert!(has(&out, 1, SessionEvent::CoopRelease { scene: 1 }) && has(&out, 2, SessionEvent::CoopRelease { scene: 1 }));
+        // Both watch it; P3 (not on the mission) is told to wait.
+        let out = srv.run_command(a, "/coopstory 1 1 1", t0);
+        assert!(events_for(&out, addr(3)).iter().filter_map(decode_session_event).any(|e| matches!(e, SessionEvent::Info { ref text } if text.contains("После сцены вы окажетесь рядом"))));
+        let _ = srv.run_command(b, "/coopstory 1 1 2", t0);
+        // One vote is not enough; the second makes everyone skip.
+        let out = srv.run_command(a, "/coopskip", t0);
+        assert!(!has(&out, 1, SessionEvent::CoopSkip { scene: 1 }));
+        let out = srv.run_command(b, "/coopskip", t0);
+        assert!(has(&out, 1, SessionEvent::CoopSkip { scene: 1 }) && has(&out, 2, SessionEvent::CoopSkip { scene: 1 }));
+        // Lock-on choices: A votes, B is asked; B votes differently: the first vote wins (tie).
+        let out = srv.run_command(a, "/coopchoice 26a18f47", t0);
+        assert!(!has(&out, 1, SessionEvent::CoopChoice { control: 0x26a1_8f47 }));
+        let out = srv.run_command(b, "/coopchoice f63a17f9", t0);
+        assert!(has(&out, 1, SessionEvent::CoopChoice { control: 0x26a1_8f47 }) && has(&out, 2, SessionEvent::CoopChoice { control: 0x26a1_8f47 }));
+        // B leaves the mission while A waits at scene 2: A goes on.
+        let _ = srv.run_command(a, "/coopscene 2", t0);
+        let out = srv.run_command(b, "/coopstory 0 0 0", t0);
+        assert!(has(&out, 1, SessionEvent::CoopRelease { scene: 2 }));
+    }
+
+    #[test]
+    fn distance_culling_seam_filters_out_of_range_when_enabled() {
+        let t0 = Instant::now();
+        let mut cfg = Config::default();
+        cfg.max_relay_distance_m = Some(100.0);
+        let mut srv = Server::new(cfg, t0);
+
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "P1"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "P2"), t0);
+        let _ = srv.on_datagram(addr(3), &hello_bytes(3, "P3"), t0);
+
+        // Place P2 nearby (x=20) and P3 far away (x=500).
+        let p2_state = Packet::new(
+            2,
+            0,
+            0,
+            20,
+            Payload::PlayerState(PlayerStateMsg {
+                player_id: 0,
+                state: PlayerState { pos: [20.0, 0.0, 0.0], ..PlayerState::default() },
+            }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(2), &p2_state, t0);
+
+        let p3_state = Packet::new(
+            2,
+            0,
+            0,
+            20,
+            Payload::PlayerState(PlayerStateMsg {
+                player_id: 0,
+                state: PlayerState { pos: [500.0, 0.0, 0.0], ..PlayerState::default() },
+            }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(3), &p3_state, t0);
+
+        // P1 moves at origin -> P2 gets it, P3 is culled.
+        let p1_state = Packet::new(
+            2,
+            0,
+            0,
+            30,
+            Payload::PlayerState(PlayerStateMsg {
+                player_id: 0,
+                state: PlayerState { pos: [0.0, 0.0, 0.0], ..PlayerState::default() },
+            }),
+        )
+        .encode()
+        .unwrap();
+        let out = srv.on_datagram(addr(1), &p1_state, t0);
+        assert_eq!(decode_for(&out, addr(2)).len(), 1);
+        assert_eq!(decode_for(&out, addr(3)).len(), 0);
+    }
+
+    fn chat_pkt(seq: u16, event_seq: u16, text: &str) -> Vec<u8> {
+        Packet::new(seq, 0, 0, 50, Payload::ReliableEvents(ReliableEventsMsg {
+            events: vec![vicelink_mp_proto::ReliableEvent { event_seq, sender_id: 0, payload: EventPayload::Chat { text: text.into() } }],
+        }))
+        .encode()
+        .unwrap()
+    }
+
+    fn events_for(out: &[Datagram], target: SocketAddr) -> Vec<vicelink_mp_proto::ReliableEvent> {
+        decode_for(out, target)
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn pos_pkt(seq: u16, x: f32) -> Vec<u8> {
+        Packet::new(seq, 0, 0, 20, Payload::PlayerState(PlayerStateMsg {
+            player_id: 0,
+            state: PlayerState { pos: [x, 0.0, 0.0], ..PlayerState::default() },
+        }))
+        .encode()
+        .unwrap()
+    }
+
+    #[test]
+    fn far_observers_get_states_thinned_by_distance_but_never_cut() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        for (n, x) in [(1u8, 0.0f32), (2, 10.0), (3, 100.0), (4, 250.0), (5, 1_000.0)] {
+            let _ = srv.on_datagram(addr(n), &hello_bytes(u32::from(n), &format!("P{n}")), t0);
+            let _ = srv.on_datagram(addr(n), &pos_pkt(1, x), t0);
+        }
+        let car = (u32::from(srv.clients[0].id) << 16) | 7;
+        let mut got = [0usize; 6];
+        let mut cars = [0usize; 6];
+        // P1 runs for 3 s at 30 Hz and drives a car beside it.
+        for i in 0..90u16 {
+            let at = t0 + Duration::from_millis(u64::from(i) * 33);
+            let out = srv.on_datagram(addr(1), &pos_pkt(2 + i, f32::from(i) * 0.1), at);
+            let veh = Packet::new(1_000 + i, 0, 0, 0, Payload::VehicleState(VehicleState { net_id: car, ..VehicleState::default() }));
+            let vout = srv.on_datagram(addr(1), &veh.encode().unwrap(), at);
+            for n in 2..=5u8 {
+                got[usize::from(n)] += decode_for(&out, addr(n)).len();
+                cars[usize::from(n)] += decode_for(&vout, addr(n)).len();
+            }
+        }
+        // First state is urgent (new player); the rest follow the tier.
+        assert_eq!(got[2], 90, "within 60 m: every update");
+        assert!((28..=35).contains(&got[3]), "100 m: ~10 Hz, got {}", got[3]);
+        assert!((14..=18).contains(&got[4]), "250 m: ~5 Hz, got {}", got[4]);
+        assert!((3..=5).contains(&got[5]), "1 km: ~1 Hz (blips keep moving), got {}", got[5]);
+        assert_eq!(cars[2], 90);
+        assert!((3..=4).contains(&cars[5]), "far cars ~1 Hz, got {}", cars[5]);
+
+        // A new action reaches even the farthest observer at once.
+        let at = t0 + Duration::from_millis(90 * 33 + 5);
+        let jump = Packet::new(500, 0, 0, 20, Payload::PlayerState(PlayerStateMsg {
+            player_id: 0,
+            state: PlayerState { pos: [9.0, 0.0, 0.0], state_id: vicelink_mp_proto::PlayerDiscreteState::Jumping, ..PlayerState::default() },
+        }));
+        let out = srv.on_datagram(addr(1), &jump.encode().unwrap(), at);
+        assert_eq!(decode_for(&out, addr(5)).len(), 1);
+    }
+
+    #[test]
+    fn chat_commands_reach_only_who_they_should() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        for (n, name) in [(1, "Ann"), (2, "Bob"), (3, "Cid")] {
+            let _ = srv.on_datagram(addr(n), &hello_bytes(u32::from(n), name), t0);
+        }
+        let (a, b) = (srv.clients[0].id, srv.clients[1].id);
+        // Whisper: Bob gets it from the server, Ann gets her copy, Cid nothing.
+        let out = srv.on_datagram(addr(1), &chat_pkt(2, 0, "/w bob meet at the pier"), t0);
+        let to_b: Vec<_> = events_for(&out, addr(2)).iter().filter_map(decode_session_event).collect();
+        assert_eq!(to_b, vec![SessionEvent::Whisper { peer: a, outgoing: false, text: "meet at the pier".into() }]);
+        let to_a: Vec<_> = events_for(&out, addr(1)).iter().filter_map(decode_session_event).collect();
+        assert_eq!(to_a, vec![SessionEvent::Whisper { peer: b, outgoing: true, text: "meet at the pier".into() }]);
+        assert!(events_for(&out, addr(3)).is_empty(), "nobody else sees a whisper");
+        // /me goes to everyone including the sender.
+        let out = srv.on_datagram(addr(2), &chat_pkt(2, 0, "/me waves"), t0);
+        for n in 1..=3 {
+            assert!(events_for(&out, addr(n)).iter().filter_map(decode_session_event).any(|e| e == SessionEvent::Emote { from: b, text: "waves".into() }));
+        }
+        // /l: only players within 40 m.
+        let _ = srv.on_datagram(addr(1), &pos_pkt(3, 0.0), t0);
+        let _ = srv.on_datagram(addr(2), &pos_pkt(3, 30.0), t0);
+        let _ = srv.on_datagram(addr(3), &pos_pkt(2, 500.0), t0);
+        let out = srv.on_datagram(addr(1), &chat_pkt(4, 1, "/l psst"), t0);
+        let near = |n| events_for(&out, addr(n)).iter().filter_map(decode_session_event).any(|e| matches!(e, SessionEvent::Nearby { .. }));
+        assert!(near(1) && near(2) && !near(3));
+        // Unknown and admin-only commands answer the sender only.
+        let out = srv.on_datagram(addr(3), &chat_pkt(3, 0, "/kick Ann"), t0);
+        assert!(matches!(events_for(&out, addr(3)).iter().find_map(decode_session_event), Some(SessionEvent::Info { .. })));
+        assert_eq!(srv.clients.len(), 3);
+        // Plain chat is still relayed as before.
+        let out = srv.on_datagram(addr(3), &chat_pkt(4, 1, "hello all"), t0);
+        assert_eq!(events_for(&out, addr(1)).len(), 1);
+    }
+
+    #[test]
+    fn legacy_server_peers_and_older_clients_get_plain_fallbacks() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "New"), t0);
+        let old = Packet::new(1, 0, 0, 10, Payload::Hello(Hello {
+            nonce: 2,
+            mp_version: MP_VERSION.into(),
+            player_name: "Old".into(),
+            caps: caps::ALL_V3 & !caps::SERVER_EXTRAS,
+            password: String::new(),
+        }))
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(2), &old, t0);
+        let new_id = srv.clients[0].id;
+        let out = srv.on_datagram(addr(1), &chat_pkt(2, 0, "/w Old hi"), t0);
+        let to_old = events_for(&out, addr(2));
+        assert_eq!(to_old.len(), 1);
+        assert_eq!(to_old[0].sender_id, new_id);
+        assert_eq!(to_old[0].payload, EventPayload::Chat { text: "(личное) hi".into() });
+        // A client without the cap sends "/w x" as plain chat: relayed as typed (its own choice).
+        let out = srv.on_datagram(addr(2), &chat_pkt(2, 0, "/w New hi"), t0);
+        assert_eq!(events_for(&out, addr(1)).len(), 1);
+    }
+
+    #[test]
+    fn admin_login_kick_ban_and_spawn_points_on_join() {
+        let t0 = Instant::now();
+        let mut cfg = Config::default();
+        cfg.admin_password = "s3cret".into();
+        cfg.spawn_points = vec![([1.0, 2.0, 3.0], 90.0)];
+        let mut srv = Server::new(cfg, t0);
+        let out = srv.on_datagram(addr(1), &hello_bytes(1, "Boss"), t0);
+        assert!(events_for(&out, addr(1)).iter().filter_map(decode_session_event).any(|e| matches!(e, SessionEvent::SpawnPoints(ref p) if p.len() == 1)));
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "Griefer"), t0);
+        let _ = srv.on_datagram(addr(1), &chat_pkt(2, 0, "/login s3cret"), t0);
+        assert!(srv.clients[0].is_admin);
+        let _ = srv.on_datagram(addr(1), &chat_pkt(3, 1, "/ban griefer spam"), t0);
+        assert_eq!(srv.clients.len(), 1);
+        let out = srv.on_datagram(addr(3), &hello_bytes(3, "Griefer"), t0);
+        assert!(decode_for(&out, addr(3)).iter().any(|p| matches!(p.payload, Payload::Refuse(Refuse { reason: RefuseReason::Banned, .. }))));
+        // Three wrong passwords and you're out.
+        let _ = srv.on_datagram(addr(4), &hello_bytes(4, "Guess"), t0);
+        for i in 0..3u16 {
+            let _ = srv.on_datagram(addr(4), &chat_pkt(2 + i, i, "/login nope"), t0);
+        }
+        assert!(srv.clients.iter().all(|c| c.name != "Guess"));
+    }
+
+    #[test]
+    fn voice_reaches_only_peers_in_range_with_distance_gain() {
+        use vicelink_mp_proto::voice::{CODEC_IMA_ADPCM, FRAME_BYTES, VoiceMsg};
+        assert_eq!(voice_gain(2.0, 60.0), Some(255));
+        assert!(voice_gain(30.0, 60.0).unwrap() < voice_gain(10.0, 60.0).unwrap());
+        assert_eq!(voice_gain(61.0, 60.0), None);
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        for (i, name, x) in [(1u8, "Talker", 0.0f32), (2, "Near", 10.0), (3, "Far", 200.0), (4, "Unplaced", 0.0)] {
+            let _ = srv.on_datagram(addr(i), &hello_bytes(u32::from(i), name), t0);
+            if name != "Unplaced" {
+                let _ = srv.on_datagram(addr(i), &pos_pkt(2, x), t0);
+            }
+        }
+        let frame = Packet::new(3, 0, 0, 30, Payload::Voice(VoiceMsg { player_id: 999, frame_seq: 7, gain: 255, codec: CODEC_IMA_ADPCM, data: vec![0; FRAME_BYTES] }))
+            .encode()
+            .unwrap();
+        let out = srv.on_datagram(addr(1), &frame, t0);
+        assert_eq!(out.len(), 1, "only Near hears it");
+        let got = decode_for(&out, addr(2));
+        let Payload::Voice(ref v) = got[0].payload else { panic!() };
+        assert_eq!((v.player_id, v.frame_seq), (srv.clients[0].id, 7));
+        assert!(v.gain > 100 && v.gain < 255);
+    }
+
+    #[test]
+    fn duel_invite_accept_hits_score_and_end() {
+        let t0 = Instant::now();
+        let evs = |out: &[Datagram], a| events_for(out, a).iter().filter_map(decode_session_event).collect::<Vec<_>>();
+        let ev_pkt = |seq: u16, event_seq: u16, payload: EventPayload| {
+            Packet::new(seq, 0, 0, 50, Payload::ReliableEvents(ReliableEventsMsg {
+                events: vec![vicelink_mp_proto::ReliableEvent { event_seq, sender_id: 0, payload }],
+            }))
+            .encode()
+            .unwrap()
+        };
+        let mut cfg = Config::default();
+        cfg.duel_first_to = 2;
+        let mut srv = Server::new(cfg, t0);
+        for (i, name, x) in [(1u8, "Ann", 0.0f32), (2, "Bob", 10.0), (3, "Cal", 5.0)] {
+            let _ = srv.on_datagram(addr(i), &hello_bytes(u32::from(i), name), t0);
+            let _ = srv.on_datagram(addr(i), &pos_pkt(2, x), t0);
+        }
+        let (ann, bob, cal) = (srv.clients[0].id, srv.clients[1].id, srv.clients[2].id);
+        let mut seq = [10u16; 4];
+        let mut eseq = [0u16; 4];
+        let mut send = |srv: &mut Server, who: u8, payload: EventPayload| {
+            let i = usize::from(who);
+            seq[i] += 1;
+            let p = ev_pkt(seq[i], eseq[i], payload);
+            eseq[i] += 1;
+            srv.on_datagram(addr(who), &p, t0)
+        };
+        let chat = |t: &str| EventPayload::Chat { text: t.into() };
+
+        let out = send(&mut srv, 1, chat("/duel bob"));
+        assert!(evs(&out, addr(2)).contains(&SessionEvent::DuelInvite { from: ann, first_to: 2, secs: 20, minutes: 30 }));
+        // Cal can't challenge Bob while Ann's invite waits.
+        let out = send(&mut srv, 3, chat("/duel bob"));
+        assert!(evs(&out, addr(3)).iter().any(|e| matches!(e, SessionEvent::Info { text } if text.contains("ждёт"))));
+        // `/accept` answers the duel (not a teleport); everyone duel-capable learns it started.
+        let out = send(&mut srv, 2, chat("/accept"));
+        for a in [addr(1), addr(2), addr(3)] {
+            assert!(evs(&out, a).iter().any(|e| matches!(e, SessionEvent::DuelStart { a, b, center, .. } if *a == ann && *b == bob && center[0] == 5.0)));
+        }
+        // PvP is off, yet the duelists hit each other; Cal can't hit either, nor be hit.
+        let hit = |victim_id| EventPayload::PlayerHit { victim_id, damage: 30, weapon_hash: 7 };
+        assert_eq!(events_for(&send(&mut srv, 1, hit(bob)), addr(2)).len(), 1);
+        assert!(events_for(&send(&mut srv, 3, hit(ann)), addr(1)).is_empty());
+        assert!(events_for(&send(&mut srv, 2, hit(cal)), addr(3)).is_empty());
+        // Bob dies twice (once by Ann, once on his own): Ann wins 2-0.
+        let death = |killer_id| EventPayload::Death { pos: [0.0; 3], killer_id, weapon_hash: 0 };
+        let out = send(&mut srv, 2, death(ann));
+        assert!(evs(&out, addr(1)).contains(&SessionEvent::DuelScore { a: ann, a_kills: 1, b: bob, b_kills: 0 }));
+        let out = send(&mut srv, 2, death(0));
+        assert!(evs(&out, addr(3)).iter().any(|e| matches!(e, SessionEvent::DuelEnd { winner, loser, winner_kills: 2, loser_kills: 0, .. } if *winner == ann && *loser == bob)));
+        // Over: Cal can hit Ann again only if PvP allows (it's off), and a new duel can start.
+        assert!(events_for(&send(&mut srv, 3, hit(ann)), addr(1)).is_empty());
+        let _ = send(&mut srv, 3, chat("/duel ann"));
+        let _ = send(&mut srv, 1, chat("/duel accept"));
+        // Cal leaves mid-duel: Ann wins.
+        let idx = srv.clients.iter().position(|c| c.id == cal).unwrap();
+        let out = srv.remove_client(idx, ByeReason::Leaving, t0);
+        assert!(evs(&out, addr(1)).iter().any(|e| matches!(e, SessionEvent::DuelEnd { winner, reason, .. } if *winner == ann && reason.contains("покинул"))));
+    }
+
+    #[test]
+    fn duel_time_limit_draw_and_host_rules() {
+        let t0 = Instant::now();
+        let evs = |out: &[Datagram], a| events_for(out, a).iter().filter_map(decode_session_event).collect::<Vec<_>>();
+        let mut cfg = Config::default();
+        cfg.duel_minutes = 1;
+        cfg.timeout = Duration::from_secs(100_000);
+        let mut srv = Server::new(cfg, t0);
+        for (i, name, x) in [(1u8, "Ann", 0.0f32), (2, "Bob", 10.0)] {
+            let _ = srv.on_datagram(addr(i), &hello_bytes(u32::from(i), name), t0);
+            let _ = srv.on_datagram(addr(i), &pos_pkt(2, x), t0);
+        }
+        let (ann, bob) = (srv.clients[0].id, srv.clients[1].id);
+        let _ = srv.run_command(ann, "/duel bob", t0);
+        let out = srv.run_command(bob, "/accept", t0);
+        // Default: own weapons, so no weapon list is sent.
+        assert!(evs(&out, addr(1)).iter().any(|e| matches!(e, SessionEvent::DuelStart { limit_secs: 60, loadout, .. } if loadout.is_empty())));
+        let _ = srv.duel_on_death(bob, t0);
+        // Not yet: the minute starts after the 3-2-1.
+        let ended = |out: &[Datagram]| evs(out, addr(1)).iter().any(|e| matches!(e, SessionEvent::DuelEnd { .. } | SessionEvent::DuelDraw { .. }));
+        assert!(!ended(&srv.tick(t0 + Duration::from_secs(62))));
+        let out = srv.tick(t0 + Duration::from_secs(64));
+        assert!(evs(&out, addr(2)).iter().any(|e| matches!(e, SessionEvent::DuelEnd { winner, winner_kills: 1, loser_kills: 0, reason, .. } if *winner == ann && reason == "время вышло")));
+        // Level when time runs out: a draw.
+        let _ = srv.run_command(ann, "/duel bob", t0);
+        let _ = srv.run_command(bob, "/accept", t0);
+        let out = srv.tick(t0 + Duration::from_secs(64));
+        assert!(evs(&out, addr(1)).iter().any(|e| matches!(e, SessionEvent::DuelDraw { kills: 0, .. })));
+        // Only the host (first to join, Ann) changes the rules; they apply to the next duel.
+        let out = srv.run_command(bob, "/duelrules 5 0 100", t0);
+        assert!(evs(&out, addr(2)).iter().any(|e| matches!(e, SessionEvent::Info { text } if text.contains("задаёт ведущий"))));
+        let _ = srv.run_command(ann, "/duelrules 5 0 100 set", t0);
+        let _ = srv.run_command(ann, "/duel bob", t0);
+        let out = srv.run_command(bob, "/accept", t0);
+        assert!(evs(&out, addr(1)).iter().any(|e| matches!(e, SessionEvent::DuelStart { first_to: 5, limit_secs: 0, radius, loadout, .. } if *radius == 100.0 && loadout.len() == 4)));
+        let out = srv.run_command(ann, "/duelrules 5 0 100 knives", t0);
+        assert!(evs(&out, addr(1)).iter().any(|e| matches!(e, SessionEvent::Info { text } if text.contains("Введите /duelrules"))));
+        assert!(srv.duels.of(ann).is_some() && srv.duels.of(ann).unwrap().limit.is_none(), "no limit: still running");
+    }
+
+    #[test]
+    fn teleport_off_ask_on() {
+        use crate::config::TeleportMode;
+        let t0 = Instant::now();
+        let evs = |out: &[Datagram], a| events_for(out, a).iter().filter_map(decode_session_event).collect::<Vec<_>>();
+        let setup = |mode| {
+            let mut cfg = Config::default();
+            cfg.teleport = mode;
+            let mut srv = Server::new(cfg, t0);
+            let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Tide"), t0);
+            let _ = srv.on_datagram(addr(2), &hello_bytes(2, "Bob"), t0);
+            let _ = srv.on_datagram(addr(2), &pos_pkt(2, 55.0), t0);
+            srv
+        };
+        let bob = |srv: &Server| srv.clients[1].id;
+
+        let mut srv = setup(TeleportMode::Off);
+        let out = srv.on_datagram(addr(1), &chat_pkt(2, 0, "/tp bob"), t0);
+        assert!(evs(&out, addr(1)).iter().any(|e| matches!(e, SessionEvent::Info { text } if text.contains("отключено"))));
+
+        let mut srv = setup(TeleportMode::On);
+        let out = srv.on_datagram(addr(1), &chat_pkt(2, 0, "/tp bob"), t0);
+        let b = bob(&srv);
+        assert!(evs(&out, addr(1)).contains(&SessionEvent::Teleport { to: b, pos: [55.0, 0.0, 0.0] }));
+
+        let mut srv = setup(TeleportMode::Ask);
+        let tide = srv.clients[0].id;
+        let out = srv.on_datagram(addr(1), &chat_pkt(2, 0, "/tp bob"), t0);
+        assert!(evs(&out, addr(2)).contains(&SessionEvent::TeleportAsk { from: tide }));
+        assert!(!evs(&out, addr(1)).iter().any(|e| matches!(e, SessionEvent::Teleport { .. })));
+        // Bob says no, then a second ask is accepted.
+        let out = srv.on_datagram(addr(2), &chat_pkt(3, 0, "/deny"), t0);
+        assert!(evs(&out, addr(1)).iter().any(|e| matches!(e, SessionEvent::Info { text } if text.contains("отклонил"))));
+        let out = srv.on_datagram(addr(2), &chat_pkt(4, 1, "/accept"), t0);
+        assert!(evs(&out, addr(2)).iter().any(|e| matches!(e, SessionEvent::Info { text } if text.contains("Запросов на перемещение нет"))));
+        let _ = srv.on_datagram(addr(1), &chat_pkt(3, 1, &format!("/tp #{}", bob(&srv))), t0);
+        let out = srv.on_datagram(addr(2), &chat_pkt(5, 2, "/accept"), t0);
+        assert!(evs(&out, addr(1)).iter().any(|e| matches!(e, SessionEvent::Teleport { .. })));
+        // An ask older than 30 s is gone.
+        let _ = srv.on_datagram(addr(1), &chat_pkt(4, 2, "/tp bob"), t0);
+        let late = t0 + commands::TELEPORT_ASK_TTL + Duration::from_secs(1);
+        let _ = srv.on_datagram(addr(1), &pos_pkt(5, 1.0), late);
+        let out = srv.on_datagram(addr(2), &chat_pkt(6, 3, "/accept"), late);
+        assert!(!evs(&out, addr(1)).iter().any(|e| matches!(e, SessionEvent::Teleport { .. })));
+    }
+
+    #[test]
+    fn auth_ticket_is_checked_off_the_tick_and_shown_in_players() {
+        let t0 = Instant::now();
+        let mut cfg = Config::default();
+        let mut srv = Server::new(cfg.clone(), t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Tide"), t0);
+        let out = srv.on_datagram(addr(1), &chat_pkt(2, 0, &format!("/auth {}", "a".repeat(32))), t0);
+        assert!(events_for(&out, addr(1)).iter().filter_map(decode_session_event).all(|e| !matches!(e, SessionEvent::Info { .. })));
+
+        cfg.accounts_url = "https://list.example.workers.dev".into();
+        let mut srv = Server::new(cfg, t0);
+        srv.account_checks.verifier = std::sync::Arc::new(|url: &str, ticket: &str| {
+            assert_eq!(url, "https://list.example.workers.dev");
+            if ticket == "a".repeat(32) { Ok("Tide\u{202E} Fluxer".into()) } else { Err("ticket is not valid".into()) }
+        });
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Tide"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "Bob"), t0);
+        let _ = srv.on_datagram(addr(1), &chat_pkt(2, 0, &format!("/auth {}", "A".repeat(32))), t0);
+        let _ = srv.on_datagram(addr(2), &chat_pkt(2, 0, &format!("/auth {}", "b".repeat(32))), t0);
+        let mut infos = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while infos.len() < 2 && Instant::now() < deadline {
+            let out = srv.tick(t0);
+            for a in [addr(1), addr(2)] {
+                infos.extend(events_for(&out, a).iter().filter_map(decode_session_event).filter_map(|e| match e {
+                    SessionEvent::Info { text } => Some((a, text)),
+                    _ => None,
+                }));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(infos.contains(&(addr(1), "Аккаунт Tide Fluxer подтверждён".to_owned())), "{infos:?}");
+        assert!(infos.contains(&(addr(2), "Не удалось подтвердить аккаунт".to_owned())));
+        assert_eq!(srv.clients[0].account.as_deref(), Some("Tide Fluxer"));
+        assert_eq!(srv.clients[1].account, None);
+        let out = srv.on_datagram(addr(2), &chat_pkt(3, 1, "/players"), t0);
+        assert!(events_for(&out, addr(2)).iter().filter_map(decode_session_event).any(|e| matches!(e, SessionEvent::Info { ref text } if text.contains("Tide [Tide Fluxer]"))));
+    }
+
+    #[test]
+    fn client_chat_cannot_spoof_server_sender_id_zero() {
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "A"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "B"), t0);
+        let a_id = srv.clients[0].id;
+
+        let spoof_pkt = Packet::new(
+            2,
+            0,
+            0,
+            50,
+            Payload::ReliableEvents(ReliableEventsMsg {
+                events: vec![vicelink_mp_proto::ReliableEvent {
+                    event_seq: 0,
+                    sender_id: 0,
+                    payload: EventPayload::Chat { text: "$VLMP:J:99:Fake".into() },
+                }],
+            }),
+        )
+        .encode()
+        .unwrap();
+        let out = srv.on_datagram(addr(1), &spoof_pkt, t0);
+        let to_b: Vec<_> = decode_for(&out, addr(2))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(to_b.len(), 1);
+        assert_eq!(to_b[0].sender_id, a_id);
+        assert_eq!(decode_session_event(&to_b[0]), None);
+    }
+
+    #[test]
+    fn world_event_relays_to_others_and_caches_host_state_for_late_joiners() {
+        use vicelink_mp_proto::ReliableEvent;
+
+        let t0 = Instant::now();
+        let mut cfg = Config::default();
+        cfg.host_name = Some("Host".into());
+        let mut srv = Server::new(cfg, t0);
+
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Host"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "Guest1"), t0 + Duration::from_millis(5));
+        let host_id = srv.clients[0].id;
+        let guest1_id = srv.clients[1].id;
+
+        let host_world = WorldState {
+            hour: 21,
+            minute: 35,
+            weather: 44,
+            flags: wflag::APPLY_TIME | wflag::APPLY_WEATHER,
+        };
+        let host_pkt = Packet::new(
+            2,
+            0,
+            0,
+            100,
+            Payload::ReliableEvents(ReliableEventsMsg {
+                events: vec![ReliableEvent {
+                    event_seq: 0,
+                    sender_id: host_id,
+                    payload: EventPayload::World(host_world),
+                }],
+            }),
+        )
+        .encode()
+        .unwrap();
+
+        let out = srv.on_datagram(addr(1), &host_pkt, t0 + Duration::from_millis(10));
+        let relayed_to_g1: Vec<_> = decode_for(&out, addr(2))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(relayed_to_g1.len(), 1);
+        assert_eq!(relayed_to_g1[0].sender_id, host_id);
+        assert_eq!(relayed_to_g1[0].payload, EventPayload::World(host_world));
+
+        // Non-host sending a World event must not overwrite the cached host World state.
+        let spoof_world = WorldState {
+            hour: 3,
+            minute: 10,
+            weather: 148,
+            flags: wflag::APPLY_TIME | wflag::APPLY_WEATHER,
+        };
+        let guest_pkt = Packet::new(
+            2,
+            0,
+            0,
+            120,
+            Payload::ReliableEvents(ReliableEventsMsg {
+                events: vec![ReliableEvent {
+                    event_seq: 0,
+                    sender_id: guest1_id,
+                    payload: EventPayload::World(spoof_world),
+                }],
+            }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(2), &guest_pkt, t0 + Duration::from_millis(15));
+
+        // Late joiner Guest2 receives existing PlayerJoined events followed by the cached host World.
+        let out_g2 =
+            srv.on_datagram(addr(3), &hello_bytes(3, "Guest2"), t0 + Duration::from_millis(20));
+        let g2_events: Vec<_> = decode_for(&out_g2, addr(3))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let world_idx = g2_events
+            .iter()
+            .position(|ev| ev.payload == EventPayload::World(host_world))
+            .expect("late joiner must receive cached host World event");
+        assert_eq!(g2_events[world_idx].sender_id, host_id);
+        let host_join_idx = g2_events
+            .iter()
+            .position(|ev| {
+                decode_session_event(ev)
+                    == Some(SessionEvent::PlayerJoined {
+                        player_id: host_id,
+                        name: "Host".into(),
+                    })
+            })
+            .expect("late joiner must receive Host PlayerJoined");
+        assert!(
+            host_join_idx < world_idx,
+            "Host PlayerJoined must precede cached World event"
+        );
+
+        // If host leaves, cached World state is cleared so subsequent joiners don't receive stale state.
+        let bye_pkt = Packet::new(
+            3,
+            0,
+            0,
+            150,
+            Payload::Bye(Bye { reason: ByeReason::Leaving, session_token: 0 }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(1), &bye_pkt, t0 + Duration::from_millis(30));
+
+        let out_g3 =
+            srv.on_datagram(addr(4), &hello_bytes(4, "Guest3"), t0 + Duration::from_millis(40));
+        let g3_has_world = decode_for(&out_g3, addr(4))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .any(|ev| matches!(ev.payload, EventPayload::World(_)));
+        assert!(!g3_has_world, "stale host World must not be sent after host leaves");
+    }
+
+    #[test]
+    fn ped_looks_relays_caches_for_late_joiners_and_skips_legacy_1_0_1_clients() {
+        use vicelink_mp_proto::{PedLooksItem, PedLooksState, ReliableEvent};
+
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+
+        // Alice (modern) and LegacyBob (1.0.1 caps without PED_LOOKS) join.
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Alice"), t0);
+        let legacy_caps = caps::ALL_V3 & !caps::PED_LOOKS;
+        let legacy_hello = Packet::new(
+            1,
+            0,
+            0,
+            10,
+            Payload::Hello(Hello {
+                nonce: 2,
+                mp_version: "0.1.0".into(),
+                player_name: "LegacyBob".into(),
+                caps: legacy_caps,
+                password: String::new(),
+            }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(2), &legacy_hello, t0 + Duration::from_millis(5));
+        let _ = srv.on_datagram(addr(3), &hello_bytes(3, "ModernCarol"), t0 + Duration::from_millis(10));
+
+        let alice_id = srv.clients[0].id;
+
+        let looks_v1 = PedLooksState {
+            version: 1,
+            outfit_hash: 0x2F68_63DD,
+            items: vec![PedLooksItem {
+                item_hash: 0x1111_2222,
+                var_hash: 0x44E2_1C90,
+                category_hash: 0xAAAA_BBBB,
+            }],
+        };
+        let looks_v2 = PedLooksState {
+            version: 2,
+            outfit_hash: 0xABCD_0002,
+            items: vec![
+                PedLooksItem {
+                    item_hash: 0x3333_4444,
+                    var_hash: 0x5555_6666,
+                    category_hash: 0x7777_8888,
+                },
+            ],
+        };
+
+        let send_looks = |seq: u16, ev_seq: u16, looks: PedLooksState| {
+            Packet::new(
+                seq,
+                0,
+                0,
+                100 + u32::from(seq),
+                Payload::ReliableEvents(ReliableEventsMsg {
+                    events: vec![ReliableEvent {
+                        event_seq: ev_seq,
+                        sender_id: 0, // server must stamp authoritative sender_id
+                        payload: EventPayload::PedLooks(looks),
+                    }],
+                }),
+            )
+            .encode()
+            .unwrap()
+        };
+
+        // Alice sends v1 -> Carol receives it verbatim with sender_id == alice_id; LegacyBob does NOT.
+        let out1 = srv.on_datagram(
+            addr(1),
+            &send_looks(2, 0, looks_v1.clone()),
+            t0 + Duration::from_millis(20),
+        );
+        let carol_evs: Vec<_> = decode_for(&out1, addr(3))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(carol_evs.len(), 1);
+        assert_eq!(carol_evs[0].sender_id, alice_id);
+        assert_eq!(carol_evs[0].payload, EventPayload::PedLooks(looks_v1.clone()));
+
+        let legacy_bob_has_looks = decode_for(&out1, addr(2))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .any(|ev| matches!(ev.payload, EventPayload::PedLooks(_)));
+        assert!(!legacy_bob_has_looks, "1.0.1 client must never receive PedLooks tag 14");
+
+        // Alice sends v2, then a stale v1 -> cache keeps v2.
+        let _ = srv.on_datagram(
+            addr(1),
+            &send_looks(3, 1, looks_v2.clone()),
+            t0 + Duration::from_millis(30),
+        );
+        let _ = srv.on_datagram(
+            addr(1),
+            &send_looks(4, 2, looks_v1),
+            t0 + Duration::from_millis(40),
+        );
+
+        // Late joiner Dave (modern) joins and receives Alice's cached v2 AFTER PlayerJoined.
+        let out_dave = srv.on_datagram(addr(4), &hello_bytes(4, "Dave"), t0 + Duration::from_millis(50));
+        let dave_evs: Vec<_> = decode_for(&out_dave, addr(4))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let join_idx = dave_evs
+            .iter()
+            .position(|ev| {
+                decode_session_event(ev)
+                    == Some(SessionEvent::PlayerJoined {
+                        player_id: alice_id,
+                        name: "Alice".into(),
+                    })
+            })
+            .expect("late joiner must receive Alice PlayerJoined");
+        let looks_idx = dave_evs
+            .iter()
+            .position(|ev| ev.payload == EventPayload::PedLooks(looks_v2.clone()))
+            .expect("late joiner must receive Alice's cached v2 PedLooks");
+        assert_eq!(dave_evs[looks_idx].sender_id, alice_id);
+        assert!(join_idx < looks_idx, "PlayerJoined must precede cached PedLooks");
+
+        // Legacy 1.0.1 late joiner Eve does NOT receive cached PedLooks.
+        let legacy_eve = Packet::new(
+            1,
+            0,
+            0,
+            10,
+            Payload::Hello(Hello {
+                nonce: 5,
+                mp_version: "0.1.0".into(),
+                player_name: "LegacyEve".into(),
+                caps: legacy_caps,
+                password: String::new(),
+            }),
+        )
+        .encode()
+        .unwrap();
+        let out_eve = srv.on_datagram(addr(5), &legacy_eve, t0 + Duration::from_millis(60));
+        let eve_has_looks = decode_for(&out_eve, addr(5))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .any(|ev| matches!(ev.payload, EventPayload::PedLooks(_)));
+        assert!(!eve_has_looks, "1.0.1 late joiner must not receive cached PedLooks");
+
+        // After Alice leaves, a new joiner Frank must not receive Alice's old looks.
+        let bye_alice = Packet::new(
+            5,
+            0,
+            0,
+            150,
+            Payload::Bye(Bye { reason: ByeReason::Leaving, session_token: 0 }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(1), &bye_alice, t0 + Duration::from_millis(70));
+        let out_frank = srv.on_datagram(addr(6), &hello_bytes(6, "Frank"), t0 + Duration::from_millis(80));
+        let frank_has_alice_looks = decode_for(&out_frank, addr(6))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .any(|ev| ev.sender_id == alice_id && matches!(ev.payload, EventPayload::PedLooks(_)));
+        assert!(!frank_has_alice_looks, "departed player's cached looks must be dropped");
+    }
+
+    #[test]
+    fn vehicle_looks_relays_caches_for_late_joiners_and_skips_legacy_clients() {
+        use vicelink_mp_proto::{
+            ReliableEvent, VehicleLooksPart, VehicleLooksState, vlook_flag,
+        };
+
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+
+        // Alice (modern), LegacyBob (1.0.1/beta caps without VEHICLE_LOOKS), and ModernCarol join.
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Alice"), t0);
+        let legacy_caps = caps::ALL_V3 & !caps::VEHICLE_LOOKS;
+        let legacy_hello = Packet::new(
+            1,
+            0,
+            0,
+            10,
+            Payload::Hello(Hello {
+                nonce: 2,
+                mp_version: "0.1.0".into(),
+                player_name: "LegacyBob".into(),
+                caps: legacy_caps,
+                password: String::new(),
+            }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(2), &legacy_hello, t0 + Duration::from_millis(5));
+        let _ = srv.on_datagram(addr(3), &hello_bytes(3, "ModernCarol"), t0 + Duration::from_millis(10));
+
+        let alice_id = srv.clients[0].id;
+        let car_net_id = (u32::from(alice_id) << 16) | 1;
+
+        let cop_v1 = VehicleLooksState {
+            net_id: car_net_id,
+            version: 1,
+            model: 0xC09C_A200_0000_0001,
+            kit: 0x0010_0001,
+            preset: 0x0020_0001,
+            flags: vlook_flag::PARTS_COMPLETE,
+            parts: vec![
+                VehicleLooksPart { slot_hash: 0x805D_8F10, item_hash: 0xAAAA_0001 },
+                VehicleLooksPart { slot_hash: 0xBC96_A7E5, item_hash: 0xBBBB_0001 },
+            ],
+            extras_mask: None,
+            dirt_level: None,
+        };
+        let cop_v2 = VehicleLooksState {
+            version: 2,
+            preset: 0x0020_0002,
+            parts: vec![
+                VehicleLooksPart { slot_hash: 0x805D_8F10, item_hash: 0xAAAA_0002 },
+                VehicleLooksPart { slot_hash: 0xBC96_A7E5, item_hash: 0xBBBB_0002 },
+            ],
+            ..cop_v1.clone()
+        };
+
+        let send_vlooks = |seq: u16, ev_seq: u16, looks: VehicleLooksState| {
+            Packet::new(
+                seq,
+                0,
+                0,
+                100 + u32::from(seq),
+                Payload::ReliableEvents(ReliableEventsMsg {
+                    events: vec![ReliableEvent {
+                        event_seq: ev_seq,
+                        sender_id: 0,
+                        payload: EventPayload::VehicleLooks(looks),
+                    }],
+                }),
+            )
+            .encode()
+            .unwrap()
+        };
+
+        // Alice sends cop_v1 -> ModernCarol receives it with sender_id == alice_id; LegacyBob does NOT.
+        let out1 = srv.on_datagram(
+            addr(1),
+            &send_vlooks(2, 0, cop_v1.clone()),
+            t0 + Duration::from_millis(20),
+        );
+        let carol_evs: Vec<_> = decode_for(&out1, addr(3))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(carol_evs.len(), 1);
+        assert_eq!(carol_evs[0].sender_id, alice_id);
+        assert_eq!(carol_evs[0].payload, EventPayload::VehicleLooks(cop_v1.clone()));
+
+        let legacy_bob_got_vlooks = decode_for(&out1, addr(2))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .any(|ev| matches!(ev.payload, EventPayload::VehicleLooks(_)));
+        assert!(
+            !legacy_bob_got_vlooks,
+            "legacy client without VEHICLE_LOOKS must never receive tag 15"
+        );
+
+        // Alice sends v2, then stale v1 -> cache keeps v2.
+        let _ = srv.on_datagram(
+            addr(1),
+            &send_vlooks(3, 1, cop_v2.clone()),
+            t0 + Duration::from_millis(30),
+        );
+        let _ = srv.on_datagram(
+            addr(1),
+            &send_vlooks(4, 2, cop_v1),
+            t0 + Duration::from_millis(40),
+        );
+
+        // Late joiner Dave (modern) receives Alice's cached v2 AFTER PlayerJoined.
+        let out_dave =
+            srv.on_datagram(addr(4), &hello_bytes(4, "Dave"), t0 + Duration::from_millis(50));
+        let dave_evs: Vec<_> = decode_for(&out_dave, addr(4))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let join_idx = dave_evs
+            .iter()
+            .position(|ev| {
+                decode_session_event(ev)
+                    == Some(SessionEvent::PlayerJoined {
+                        player_id: alice_id,
+                        name: "Alice".into(),
+                    })
+            })
+            .expect("late joiner must receive Alice PlayerJoined");
+        let looks_idx = dave_evs
+            .iter()
+            .position(|ev| ev.payload == EventPayload::VehicleLooks(cop_v2.clone()))
+            .expect("late joiner must receive Alice's cached v2 VehicleLooks");
+        assert_eq!(dave_evs[looks_idx].sender_id, alice_id);
+        assert!(join_idx < looks_idx, "PlayerJoined must precede cached VehicleLooks");
+
+        // Legacy late joiner Eve does NOT receive cached VehicleLooks.
+        let legacy_eve = Packet::new(
+            1,
+            0,
+            0,
+            10,
+            Payload::Hello(Hello {
+                nonce: 5,
+                mp_version: "0.1.0".into(),
+                player_name: "LegacyEve".into(),
+                caps: legacy_caps,
+                password: String::new(),
+            }),
+        )
+        .encode()
+        .unwrap();
+        let out_eve = srv.on_datagram(addr(5), &legacy_eve, t0 + Duration::from_millis(60));
+        let eve_has_vlooks = decode_for(&out_eve, addr(5))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .any(|ev| matches!(ev.payload, EventPayload::VehicleLooks(_)));
+        assert!(!eve_has_vlooks, "legacy late joiner must not receive cached VehicleLooks");
+
+        // After Alice leaves, a new joiner Frank must not receive Alice's old vehicle looks.
+        let bye_alice = Packet::new(
+            5,
+            0,
+            0,
+            150,
+            Payload::Bye(Bye { reason: ByeReason::Leaving, session_token: 0 }),
+        )
+        .encode()
+        .unwrap();
+        let _ = srv.on_datagram(addr(1), &bye_alice, t0 + Duration::from_millis(70));
+        let out_frank =
+            srv.on_datagram(addr(6), &hello_bytes(6, "Frank"), t0 + Duration::from_millis(80));
+        let frank_has_alice_vlooks = decode_for(&out_frank, addr(6))
+            .into_iter()
+            .filter_map(|p| match p.payload {
+                Payload::ReliableEvents(m) => Some(m.events),
+                _ => None,
+            })
+            .flatten()
+            .any(|ev| matches!(ev.payload, EventPayload::VehicleLooks(_)));
+        assert!(
+            !frank_has_alice_vlooks,
+            "departed player's cached vehicle looks must be dropped"
+        );
+    }
+
+    #[test]
+    fn player_pose_relays_immediately_enforces_latest_wins_and_isolates_legacy_clients() {
+        use vicelink_mp_proto::{BoneRotation, ClothingPartPose, pose_flag};
+
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+
+        // Alice (modern), LegacyBob (no PED_POSE), ModernCarol (modern) join.
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Alice"), t0);
+        let legacy_caps = caps::ALL_V3 & !caps::PED_POSE;
+        let legacy_hello = Packet::new(
+            1,
+            0,
+            0,
+            10,
+            Payload::Hello(Hello {
+                nonce: 2,
+                mp_version: "0.1.0".into(),
+                player_name: "LegacyBob".into(),
+                caps: legacy_caps,
+                password: String::new(),
+            }),
+        )
+        .encode()
+        .unwrap();
+        let bob_out = srv.on_datagram(addr(2), &legacy_hello, t0 + Duration::from_millis(5));
+        let bob_welcome = decode_for(&bob_out, addr(2))
+            .into_iter()
+            .find_map(|p| match p.payload {
+                Payload::Welcome(w) => Some(w),
+                _ => None,
+            })
+            .expect("LegacyBob must receive Welcome");
+        assert_eq!(bob_welcome.caps & caps::PED_POSE, 0);
+
+        let _ = srv.on_datagram(addr(3), &hello_bytes(3, "ModernCarol"), t0 + Duration::from_millis(10));
+        let alice_id = srv.clients[0].id;
+
+        // Place all three within 10 m via PlayerState.
+        for (idx, x) in [(1u8, 0.0f32), (2, 5.0), (3, 10.0)] {
+            let st = Packet::new(
+                10,
+                0,
+                0,
+                100,
+                Payload::PlayerState(PlayerStateMsg {
+                    player_id: 0,
+                    state: PlayerState { pos: [x, 0.0, 0.0], ..PlayerState::default() },
+                }),
+            )
+            .encode()
+            .unwrap();
+            let _ = srv.on_datagram(addr(idx), &st, t0 + Duration::from_millis(20));
+        }
+
+        let make_pose = |hdr_seq: u16, pose_seq: u16| {
+            Packet::new(
+                hdr_seq,
+                0,
+                0,
+                1000 + u32::from(pose_seq) * 33,
+                Payload::PlayerPose(PlayerPoseMsg {
+                    player_id: 0,
+                    pose_seq,
+                    sender_timestamp_ms: 1000 + u32::from(pose_seq) * 33,
+                    model_hash: 0xFBF1_DAE4_1545_B75D,
+                    bone_set_id: 0x560,
+                    flags: pose_flag::KEYFRAME,
+                    bones: (0..155u16)
+                        .map(|i| BoneRotation::new(i, [0.0, 0.0, 0.0, 1.0]))
+                        .collect(),
+                    clothing_parts: vec![ClothingPartPose {
+                        part_hash: 0xCAFE,
+                        bones: vec![BoneRotation::new(0, [0.0, 0.0, 0.0, 1.0])],
+                    }],
+                    ..PlayerPoseMsg::default()
+                }),
+            )
+            .encode()
+            .unwrap()
+        };
+
+        // Alice sends pose_seq = 5 -> ModernCarol receives it immediately with stamped player_id,
+        // preserved header seq/timestamp, and clothing intact; LegacyBob gets NOTHING.
+        let out = srv.on_datagram(addr(1), &make_pose(20, 5), t0 + Duration::from_millis(30));
+        let carol_pkts = decode_for(&out, addr(3));
+        assert_eq!(carol_pkts.len(), 1);
+        assert_eq!(carol_pkts[0].header.seq, 20);
+        assert_eq!(carol_pkts[0].header.timestamp_ms, 1000 + 5 * 33);
+        let Payload::PlayerPose(got) = &carol_pkts[0].payload else {
+            panic!("expected PlayerPose");
+        };
+        assert_eq!(got.player_id, alice_id);
+        assert_eq!(got.pose_seq, 5);
+        assert_eq!(got.bones.len(), 155);
+        assert!(got.has_clothing(), "close peer must keep optional clothing");
+
+        assert!(
+            decode_for(&out, addr(2)).is_empty(),
+            "legacy client without PED_POSE must never receive PlayerPose"
+        );
+
+        // Latest-wins: stale pose_seq = 4 and duplicate pose_seq = 5 are dropped.
+        assert!(srv.on_datagram(addr(1), &make_pose(21, 4), t0 + Duration::from_millis(40)).is_empty());
+        assert!(srv.on_datagram(addr(1), &make_pose(22, 5), t0 + Duration::from_millis(50)).is_empty());
+
+        // Newer pose_seq = 6 relays immediately.
+        let out2 = srv.on_datagram(addr(1), &make_pose(23, 6), t0 + Duration::from_millis(63));
+        assert_eq!(decode_for(&out2, addr(3)).len(), 1);
+        assert!(decode_for(&out2, addr(2)).is_empty());
+
+        // Spoofed pose from LegacyBob (who never negotiated PED_POSE) is ignored.
+        let spoof_out = srv.on_datagram(addr(2), &make_pose(30, 1), t0 + Duration::from_millis(70));
+        assert!(spoof_out.is_empty());
+    }
+
+    #[test]
+    fn player_pose_distance_tiered_rates_and_clothing_stripping() {
+        use vicelink_mp_proto::{BoneRotation, ClothingPartPose, pose_flag};
+
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config::default(), t0);
+
+        // Sender at origin; 4 modern recipients at 15 m (Close), 40 m (Mid), 90 m (Far), 150 m (Culled).
+        let _ = srv.on_datagram(addr(1), &hello_bytes(1, "Sender"), t0);
+        let _ = srv.on_datagram(addr(2), &hello_bytes(2, "ClosePeer"), t0);
+        let _ = srv.on_datagram(addr(3), &hello_bytes(3, "MidPeer"), t0);
+        let _ = srv.on_datagram(addr(4), &hello_bytes(4, "FarPeer"), t0);
+        let _ = srv.on_datagram(addr(5), &hello_bytes(5, "CulledPeer"), t0);
+
+        for (idx, x) in [(1u8, 0.0f32), (2, 15.0), (3, 40.0), (4, 90.0), (5, 150.0)] {
+            let st = Packet::new(
+                10,
+                0,
+                0,
+                100,
+                Payload::PlayerState(PlayerStateMsg {
+                    player_id: 0,
+                    state: PlayerState { pos: [x, 0.0, 0.0], ..PlayerState::default() },
+                }),
+            )
+            .encode()
+            .unwrap();
+            let _ = srv.on_datagram(addr(idx), &st, t0 + Duration::from_millis(10));
+        }
+
+        let mut close_rx = 0usize;
+        let mut mid_rx = 0usize;
+        let mut far_rx = 0usize;
+        let mut culled_rx = 0usize;
+        let mut close_clothing_seen = 0usize;
+        let mut mid_clothing_seen = 0usize;
+        let mut far_clothing_seen = 0usize;
+
+        // Stream 1 second of 30 Hz poses (frames 0..30, keyframe every 15 frames).
+        for frame in 0..30u16 {
+            let is_kf = frame % 15 == 0;
+            let flags = if is_kf { pose_flag::KEYFRAME } else { pose_flag::DELTA };
+            let bones: Vec<BoneRotation> = (0..(if is_kf { 150u16 } else { 50u16 }))
+                .map(|i| BoneRotation::new(i, [0.0, 0.0, 0.0, 1.0]))
+                .collect();
+            let raw = Packet::new(
+                100 + frame,
+                0,
+                0,
+                u32::from(frame) * 33,
+                Payload::PlayerPose(PlayerPoseMsg {
+                    player_id: 0,
+                    pose_seq: frame + 1,
+                    sender_timestamp_ms: u32::from(frame) * 33,
+                    model_hash: 0xFBF1_DAE4_1545_B75D,
+                    bone_set_id: 0x560,
+                    flags,
+                    bones,
+                    clothing_parts: vec![ClothingPartPose {
+                        part_hash: 0x1111,
+                        bones: vec![BoneRotation::new(0, [0.0, 0.0, 0.0, 1.0])],
+                    }],
+                    ..PlayerPoseMsg::default()
+                }),
+            )
+            .encode()
+            .unwrap();
+
+            let now = t0 + Duration::from_millis(20 + u64::from(frame) * 33);
+            let out = srv.on_datagram(addr(1), &raw, now);
+
+            for p in decode_for(&out, addr(2)) {
+                close_rx += 1;
+                if let Payload::PlayerPose(m) = p.payload
+                    && m.has_clothing()
+                {
+                    close_clothing_seen += 1;
+                }
+            }
+            for p in decode_for(&out, addr(3)) {
+                mid_rx += 1;
+                if let Payload::PlayerPose(m) = p.payload
+                    && m.has_clothing()
+                {
+                    mid_clothing_seen += 1;
+                }
+            }
+            for p in decode_for(&out, addr(4)) {
+                far_rx += 1;
+                if let Payload::PlayerPose(m) = p.payload
+                    && m.has_clothing()
+                {
+                    far_clothing_seen += 1;
+                }
+            }
+            culled_rx += decode_for(&out, addr(5)).len();
+        }
+
+        assert_eq!(close_rx, 30, "Close (<= 25 m) must receive full 30 Hz");
+        assert!(
+            (15..=16).contains(&mid_rx),
+            "Mid (25..60 m) must receive ~15 Hz (+ keyframe guarantee), got {mid_rx}"
+        );
+        assert!(
+            (10..=11).contains(&far_rx),
+            "Far (60..120 m) must receive ~10 Hz, got {far_rx}"
+        );
+        assert_eq!(culled_rx, 0, "Culled (> 120 m) must receive 0 Hz");
+        assert_eq!(close_clothing_seen, 30, "Close peer must retain optional clothing");
+        assert_eq!(mid_clothing_seen, 0, "Mid peer must have clothing stripped");
+        assert_eq!(far_clothing_seen, 0, "Far peer must have clothing stripped");
+    }
+
+    #[test]
+    fn player_pose_8_player_byte_budget() {
+        use vicelink_mp_proto::{BoneRotation, POSE_KEYFRAME_INTERVAL, pose_flag};
+
+        let t0 = Instant::now();
+        let mut srv = Server::new(Config { max_players: 8, ..Config::default() }, t0);
+
+        // 8 modern players spread along a realistic street:
+        // cluster A at x = 0, 8, 16, 22 m; mid group at x = 45, 55, 65 m; far player at x = 105 m.
+        let positions: [f32; 8] = [0.0, 8.0, 16.0, 22.0, 45.0, 55.0, 65.0, 105.0];
+        for i in 0..8u8 {
+            let _ = srv.on_datagram(addr(i + 1), &hello_bytes(u32::from(i + 1), &format!("P{}", i + 1)), t0);
+            let st = Packet::new(
+                10,
+                0,
+                0,
+                100,
+                Payload::PlayerState(PlayerStateMsg {
+                    player_id: 0,
+                    state: PlayerState {
+                        pos: [positions[i as usize], 0.0, 0.0],
+                        ..PlayerState::default()
+                    },
+                }),
+            )
+            .encode()
+            .unwrap();
+            let _ = srv.on_datagram(addr(i + 1), &st, t0 + Duration::from_millis(5));
+        }
+
+        // Simulate 1 full second (30 frames @ 33 ms) of all 8 players actively streaming
+        // 160-bone keyframes every 15 frames (2 Hz) + 55-bone sparse deltas (28 Hz).
+        let mut rx_bytes_per_client = [0usize; 8];
+        let mut total_server_tx_bytes = 0usize;
+        let mut total_client_tx_bytes = 0usize;
+
+        for frame in 0..30u16 {
+            let is_kf = frame % POSE_KEYFRAME_INTERVAL == 0;
+            let bone_count = if is_kf { 160u16 } else { 55u16 };
+            let flags = if is_kf { pose_flag::KEYFRAME } else { pose_flag::DELTA };
+            let bones: Vec<BoneRotation> = (0..bone_count)
+                .map(|b| BoneRotation::new(b, [0.0, 0.0, 0.0, 1.0]))
+                .collect();
+
+            let now = t0 + Duration::from_millis(20 + u64::from(frame) * 33);
+            for sender_i in 0..8u8 {
+                let raw = Packet::new(
+                    100 + frame,
+                    0,
+                    0,
+                    u32::from(frame) * 33,
+                    Payload::PlayerPose(PlayerPoseMsg {
+                        player_id: 0,
+                        pose_seq: frame + 1,
+                        sender_timestamp_ms: u32::from(frame) * 33,
+                        model_hash: 0xFBF1_DAE4_1545_B75D,
+                        bone_set_id: 0x560,
+                        flags,
+                        bones: bones.clone(),
+                        ..PlayerPoseMsg::default()
+                    }),
+                )
+                .encode()
+                .unwrap();
+                assert!(raw.len() <= vicelink_mp_proto::MAX_PACKET_SIZE);
+                if sender_i == 0 {
+                    total_client_tx_bytes += raw.len();
+                }
+
+                let out = srv.on_datagram(addr(sender_i + 1), &raw, now);
+                for (dst, bytes) in out {
+                    total_server_tx_bytes += bytes.len();
+                    let dst_idx = (dst.port() - 30_001) as usize;
+                    rx_bytes_per_client[dst_idx] += bytes.len();
+                }
+            }
+        }
+
+        let max_client_rx_bytes = *rx_bytes_per_client.iter().max().unwrap();
+        // Single-player TX (~14 kB/s) is less than half of the reference mod's ~31 kB/s.
+        assert!(
+            total_client_tx_bytes <= 18_000,
+            "single player 160-bone TX {total_client_tx_bytes} B/s exceeded 18 kB/s"
+        );
+        // With 8 players and distance-tiered 30/15/10/0 Hz relay, peak client RX stays <= 80 kB/s
+        // and total server egress stays <= 550 kB/s (< 4.5 Mbps, comfortable on home upload / Tunnel).
+        assert!(
+            max_client_rx_bytes <= 80_000,
+            "8-player peak client RX {max_client_rx_bytes} B/s exceeded 80 kB/s"
+        );
+        assert!(
+            total_server_tx_bytes <= 550_000,
+            "8-player server TX {total_server_tx_bytes} B/s exceeded 550 kB/s"
+        );
+        assert!(
+            rx_bytes_per_client[7] < rx_bytes_per_client[0],
+            "far player at 105 m ({} B/s) must receive less pose data than clustered player ({} B/s)",
+            rx_bytes_per_client[7],
+            rx_bytes_per_client[0]
+        );
+    }
+}
