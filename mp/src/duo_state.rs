@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! DUO 2.3 RU. Only the host's session rules travel over the network.
+//! DUO 2.4 RU. Only the host's session rules travel over the network.
 //! Local camera, HUD and personal appearance always stay local.
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -27,9 +27,6 @@ pub struct Settings {
     pub armor: bool,
     pub car_god: bool,
     pub auto_fuel: bool,
-    pub follow: u8,
-    pub gap: u8,
-    pub passenger: bool,
     pub showcase: bool,
     pub left: bool,
     pub stats: bool,
@@ -81,9 +78,6 @@ impl Default for Settings {
             armor: false,
             car_god: false,
             auto_fuel: false,
-            follow: 0,
-            gap: 0,
-            passenger: true,
             showcase: false,
             left: false,
             stats: true,
@@ -144,9 +138,7 @@ impl Settings {
         for (i,key) in d.shortcuts.iter_mut().enumerate() {
             if *key>0x1FE || !crate::input::is_bindable_vk(*key&0xff) { *key=defaults.shortcuts[i]; }
         }
-        d.follow = d.follow.min(2);
         d.near = d.near.min(2);
-        d.gap = d.gap.min(2);
         d.lift = d.lift.min(12);
         d.inset = d.inset.min(12);
         d.zoom = d.zoom.min(6);
@@ -259,20 +251,6 @@ impl Rules {
 static OPTIONS: AtomicU32 = AtomicU32::new(224);
 pub fn options() -> u32 {
     OPTIONS.load(Acquire)
-}
-static BOT: AtomicU16 = AtomicU16::new(0);
-static BOT_CMD: AtomicU16 = AtomicU16::new(0);
-pub fn bot_status() -> u16 {
-    BOT.load(Acquire)
-}
-pub fn bot_update(s: u16) {
-    BOT.store(s, Release)
-}
-pub fn bot_cmd(n: u16) {
-    BOT_CMD.store(n, Release)
-}
-pub fn take_bot() -> u16 {
-    BOT_CMD.swap(0, AcqRel)
 }
 static WRITE: AtomicBool = AtomicBool::new(false);
 pub fn request_save() {

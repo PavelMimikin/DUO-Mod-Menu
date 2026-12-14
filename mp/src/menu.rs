@@ -345,7 +345,7 @@ impl MpMenuController {
         ctrl
     }
 
-    /// Returns the formatted version badge (`"DUO 2.3 RU · Vice Link 0.17.1"`).
+    /// Returns the formatted version badge (`"DUO 2.4 RU · Vice Link 0.17.1"`).
     pub fn version_badge() -> String {
         format!("DUO 2.4 RU · Vice Link {MP_VERSION}{MP_PRERELEASE}")
     }
@@ -2872,11 +2872,11 @@ mod tests {
         assert!(!ctrl.ui.is_visible());
         assert!(ctrl.ui.hud.is_empty());
 
-        // Open menu -> bottom-right shows "DUO 2.3 RU · Vice Link 0.17.1", top-left stays empty.
+        // Open menu -> bottom-right shows "DUO 2.4 RU · Vice Link 0.17.1", top-left stays empty.
         ctrl.handle_event(InputEvent::ToggleOpen);
         assert!(ctrl.ui.menu.is_open());
         assert_eq!(ctrl.ui.hud.top_left, "");
-        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.3 RU · Vice Link 0.17.1");
+        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.4 RU · Vice Link 0.17.1");
 
         // Navigate to Interface -> Preview HUD -> turn On.
         select_row(&mut ctrl, "interface");
@@ -2887,7 +2887,7 @@ mod tests {
         ctrl.handle_event(InputEvent::Select);
         assert!(ctrl.preview_hud);
         assert_eq!(ctrl.ui.hud.top_left, "— мс · 1/8 · Ведущий Tide");
-        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.3 RU · Vice Link 0.17.1");
+        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.4 RU · Vice Link 0.17.1");
 
         // Close menu -> Preview HUD stays visible with both corners.
         let fx = ctrl.handle_event(InputEvent::ToggleOpen);
@@ -2895,7 +2895,7 @@ mod tests {
         assert!(!ctrl.ui.menu.is_open());
         assert!(ctrl.ui.is_visible());
         assert_eq!(ctrl.ui.hud.top_left, "— мс · 1/8 · Ведущий Tide");
-        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.3 RU · Vice Link 0.17.1");
+        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.4 RU · Vice Link 0.17.1");
 
         // Verify layout renders the em-dash and middle dot without falling back to '?'; with the
         // menu closed the only shapes are the status pill's shadow, fill and outline (0.15.0).
@@ -2998,7 +2998,7 @@ mod tests {
         // Live HUD is always shown while connected, even when menu is closed.
         assert!(ctrl.ui.is_visible());
         assert_eq!(ctrl.ui.hud.top_left, "46 мс · 3/8 · Ведущий Tide");
-        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.3 RU · Vice Link 0.17.1");
+        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.4 RU · Vice Link 0.17.1");
 
         // With presence notice active.
         ctrl.sync_session(&connected_snap, &host_snap, Some("Alex вошёл в игру"));
@@ -3114,7 +3114,7 @@ mod tests {
                 .find(|i| i.id == id)
                 .and_then(MenuItem::right_text)
         };
-        assert_eq!(val("about_version").as_deref(), Some("DUO 2.3 RU · Vice Link 0.17.1"));
+        assert_eq!(val("about_version").as_deref(), Some("DUO 2.4 RU · Vice Link 0.17.1"));
         // Technical rows (load path, hook owner, position) are not shown to players any more.
         for gone in ["about_load_path", "about_menu_detected", "about_hub_owner", "about_player_pos"] {
             assert!(val(gone).is_none(), "{gone} still on the About page");

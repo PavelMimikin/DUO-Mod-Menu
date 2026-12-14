@@ -71,6 +71,28 @@ mod sync {
     }
 }
 mod input {
+    pub fn is_nav_bindable_vk(vk:u32) -> bool {
+    (0x08..=0xFE).contains(&vk) && !matches!(vk,0x1B|0x10..=0x12|0x14|0x5B..=0x5D|0xA0..=0xA5)
+}
+    pub fn is_bindable_vk(vk: u32) -> bool {
+    (0x08..=0xFE).contains(&vk)
+        && !matches!(
+            vk,
+            0x08 | 0x0D
+                | 0x10..=0x12
+                | 0x14
+                | 0x1B
+                | 0x25..=0x28
+                | 0x5B..=0x5D
+                | 0x60
+                | 0x62
+                | 0x64
+                | 0x65
+                | 0x66
+                | 0x68
+                | 0xA0..=0xA5
+        )
+}
     pub use vicelink_mp_ui::input::*;
     pub fn monotonic_ms() -> u64 {
         500
@@ -172,7 +194,6 @@ impl MpMenuController {
             duo_health(),
             duo_team(),
             duo_signals(&config),
-            duo_bot(&config.duo),
             duo_storage(&config.duo),
             duo_service(),
             duo_create(&config.duo),
@@ -320,7 +341,6 @@ fn duo_all_russian_pages_fit_and_use_real_glyphs() {
         "duo_health",
         "duo_team",
         "duo_signals",
-        "duo_bot",
         "duo_storage",
         "duo_service",
         "host",
@@ -431,7 +451,6 @@ fn duo_only_one_home_per_setting() {
         "duo_health",
         "duo_team",
         "duo_signals",
-        "duo_bot",
         "duo_storage",
         "duo_service",
         "host",
@@ -457,9 +476,8 @@ fn duo_only_one_home_per_setting() {
 fn duo_store_modes_and_appearance_in_one_file() {
     let mut d = duo_state::Settings::default();
     d.chime = false;
-    d.mode = 2;
+    d.mode = 1;
     d.god = true;
-    d.passenger = false;
     d.zoom = 3;
     d.showcase = false;
     d.near = 2;
@@ -725,14 +743,10 @@ fn duo_radar_cycles_independently_and_respects_the_switch() {
 }
 
 #[test]
-fn duo_network_mode_routes_and_claims_a_local_bot_seat() {
-    for mode in 0..=2 {
+fn duo_network_modes_route_to_private_coop() {
+    for mode in 0..=1 {
         let mut cfg = MpConfig::default();
-        cfg.server_password = if mode == 2 {
-            String::new()
-        } else {
-            "test".into()
-        };
+        cfg.server_password = "test".into();
         let mut m = MpMenuController::new(cfg, AboutSnapshot);
         m.handle_event(InputEvent::ToggleOpen);
         m.handle_event(InputEvent::Select);

@@ -73,6 +73,18 @@ pub mod rva {
         pub current_vehicle: u64,
     }
 }
+impl rva::RvaTable {
+    pub fn get(&self, _: &str) -> Option<u64> { None }
+}
+pub mod camera {
+    pub use original_game::camera::CameraFrame;
+    pub fn read_camera_frame(_:u64, _: &super::rva::RvaTable) -> Option<CameraFrame> { None }
+}
+mod sync {
+    pub mod markers {
+        pub fn camera_ray_hit(_: &crate::entity::GameThread, _:u64, _: &crate::rva::RvaTable, _:[f32;3], _:[f32;3], _:[f32;3], _:u64, _:f32) -> Option<([f32;3], Option<crate::entity::ScriptHandle>)> { None }
+    }
+}
 pub mod missions {
     pub const RVA_ON_MISSION_FLAG: u64 = 3;
 }
