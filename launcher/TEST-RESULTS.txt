@@ -1,0 +1,15 @@
+=== RUN   TestVersion
+--- PASS: TestVersion (0.00s)
+=== RUN   TestTrust
+--- PASS: TestTrust (0.00s)
+=== RUN   TestUnsafeZIP
+--- PASS: TestUnsafeZIP (0.01s)
+=== RUN   TestActualPackage
+    core_test.go:127: actual ZIP: fresh install, update, backup, configuration preservation, hash rejection, running-game guard passed
+--- PASS: TestActualPackage (1.86s)
+=== RUN   TestRollbackActualPackage
+--- PASS: TestRollbackActualPackage (0.64s)
+=== RUN   TestReleaseDownload
+--- PASS: TestReleaseDownload (0.00s)
+PASS
+ok  	duo-launcher	(cached)
