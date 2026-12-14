@@ -516,17 +516,13 @@ impl MpMenuController {
                         "duo_result" => duo_label(
                             i,
                             if offline {
-                                if self.config.server_password.is_empty()
-                                   
-                                {
+                                if self.config.server_password.is_empty() {
                                     "Задайте пароль в разделе правил"
                                 } else {
                                     "Нет подключения"
                                 }
                             } else if !live {
                                 "Подключение или другой режим"
-                            } else if test {
-                                "Тест с ботом"
                             } else if friend {
                                 if free {
                                     "Свободная игра"
@@ -870,7 +866,7 @@ impl MpMenuController {
             self.duo_status("Сначала выйдите из сессии");
             return;
         }
-        if self.config.server_password.is_empty() && self.config.duo.mode != 2 {
+        if self.config.server_password.is_empty() {
             self.host_copy_feedback = Some("Задайте пароль в разделе правил".into());
             self.duo_status("Задайте пароль в разделе правил");
             return;
