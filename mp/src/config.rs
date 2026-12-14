@@ -172,6 +172,9 @@ impl PadCombo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MpConfig {
     pub duo: crate::duo_state::Settings,
+    pub feature_binds: std::collections::BTreeMap<String,u32>,
+    pub feature_favorites: std::collections::BTreeSet<String>,
+    pub deck_style:u8,
     pub player_name: String,
     /// Win32 virtual-key code for toggling the MP menu (default `0x7A` = `F11`).
     pub menu_key: u32,
@@ -281,6 +284,9 @@ impl Default for MpConfig {
             menu_key: DEFAULT_MENU_KEY_VK,
             pad_combo: PadCombo::RbDpadRight,
             duo: Default::default(),
+            feature_binds:Default::default(),
+            feature_favorites:Default::default(),
+            deck_style:0,
             show_hud: true,
             profile: false,
             empty_world: true,
@@ -378,6 +384,14 @@ impl MpConfig {
                     }
                 }
                 "duo_v2" => cfg.duo = crate::duo_state::Settings::from_ini(val),
+                "deck_style"=>cfg.deck_style=val.parse::<u8>().unwrap_or(0).min(2),
+                "feature_binds"=>if let Ok(mut v)=serde_json::from_str::<std::collections::BTreeMap<String,u32>>(val){
+                    v.retain(|id,key|id.starts_with("d_")&&id.len()<64&&*key<=0x7fe&&crate::input::is_bindable_vk(*key&0xff));
+                    cfg.feature_binds=v;
+                },
+                "feature_favorites"=>if let Ok(mut v)=serde_json::from_str::<std::collections::BTreeSet<String>>(val){
+                    v.retain(|id|id.starts_with("d_")&&id.len()<64);cfg.feature_favorites=v;
+                },
                 "show_hud" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.show_hud = b;
@@ -637,6 +651,9 @@ impl MpConfig {
         if let Ok(duo) = serde_json::to_string(&self.duo) {
             out.push_str(&format!("duo_v2 = {duo}\r\n"));
         }
+        out.push_str(&format!("deck_style = {}\r\n",self.deck_style));
+        if let Ok(v)=serde_json::to_string(&self.feature_binds){out.push_str(&format!("feature_binds = {v}\r\n"));}
+        if let Ok(v)=serde_json::to_string(&self.feature_favorites){out.push_str(&format!("feature_favorites = {v}\r\n"));}
         out.push_str(&format!("show_hud = {}\r\n", self.show_hud));
         out.push_str(&format!("profile = {}\r\n", self.profile));
         out.push_str(&format!("empty_world = {}\r\n", self.empty_world));

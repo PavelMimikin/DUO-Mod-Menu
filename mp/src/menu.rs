@@ -272,6 +272,8 @@ pub struct MpMenuController {
     moving: Option<(i8, i8)>,
     /// Waiting for a key press to rebind the menu or chat key.
     binding: Option<BindTarget>,
+    feature_binding:Option<String>,
+    deck_filter:usize,
     /// Sanitized public servers currently shown on the Server Browser page (capped at 30).
     browser_rows: Vec<BrowserRow>,
     /// True while a background `/v1/servers` fetch is in flight.
@@ -322,6 +324,8 @@ impl MpMenuController {
             quick_return: Vec::new(),
             moving: None,
             binding: None,
+            feature_binding:None,
+            deck_filter:0,
             browser_rows: Vec::new(),
             browser_loading: false,
             browser_error: None,
@@ -339,15 +343,16 @@ impl MpMenuController {
             duo_keys:[false;8],
         };
         ctrl.sync_key_rows();
+        ctrl.deck_sync();
         ctrl.sync_character_pages();
         ctrl.sync_account_page();
         ctrl.refresh_hud();
         ctrl
     }
 
-    /// Returns the formatted version badge (`"DUO 2.4 RU · Vice Link 0.17.1"`).
+    /// Returns the formatted version badge (`"DUO 2.5 RU · Vice Link 0.17.1"`).
     pub fn version_badge() -> String {
-        format!("DUO 2.4 RU · Vice Link {MP_VERSION}{MP_PRERELEASE}")
+        format!("DUO 2.5 RU · Vice Link {MP_VERSION}{MP_PRERELEASE}")
     }
 
     /// Returns the formatted Gate 1 Preview HUD top-left string:
@@ -598,7 +603,7 @@ impl MpMenuController {
         if !query.is_empty() {
             for id in destinations {
                 if let Some(page) = self.ui.menu.page(id) {
-                    let found = page.items.iter().find(|item| item.label.to_lowercase().contains(&query));
+                    let found = page.items.iter().find(|item| item.label.to_lowercase().contains(&query)||item.detail.to_lowercase().contains(&query)||self.config.feature_binds.get(&item.id).is_some_and(|&v|deck_chord_name(v).to_lowercase().contains(&query)));
                     if page.title.to_lowercase().contains(&query) || found.is_some() {
                         let detail = found.map_or("Открыть раздел", |i| i.label.as_str());
                         rows.push(MenuItem::submenu(format!("search_{id}"), &page.title, id)
@@ -622,7 +627,7 @@ impl MpMenuController {
     }
 
     /// True while Settings waits for a key press to rebind a key.
-    pub fn is_binding(&self) -> bool { self.binding.is_some() }
+    pub fn is_binding(&self) -> bool { self.binding.is_some() || self.feature_binding.is_some() }
     pub fn binding_accepts_nav(&self) -> bool { matches!(self.binding,Some(BindTarget::Nav(_))) }
     pub fn binding_accepts_ctrl(&self) -> bool { matches!(self.binding,Some(BindTarget::Shortcut(_))) }
     pub(crate) fn cycle_duo_tab(&mut self, step:isize) {
@@ -647,6 +652,7 @@ impl MpMenuController {
     /// Ends a rebind: `Some(vk)` sets the key (swapping with the other key if it already has
     /// it), `None` cancels.
     pub fn finish_binding(&mut self, vk: Option<u32>) -> MenuSideEffects {
+        if self.feature_binding.is_some(){return self.finish_feature_binding(vk);}
         let mut fx = MenuSideEffects::default();
         let Some(target) = self.binding.take() else {
             return fx;
@@ -656,7 +662,7 @@ impl MpMenuController {
             let conflicts: Vec<_> = BindTarget::ALL.into_iter()
                 .filter(|t| *t != target && *t.slot(&mut self.config) == vk).collect();
             // The swap must be valid in both contexts (Ctrl shortcuts cannot become nav keys).
-            if target.accepts(vk) && conflicts.iter().all(|t| t.accepts(old)) && conflicts.len()<=1 {
+            if target.accepts(vk) && !matches!(vk&0xff,0x75|0x76) && !self.config.feature_binds.values().any(|k|*k&0xff==vk&0xff) && conflicts.iter().all(|t| t.accepts(old)) && conflicts.len()<=1 {
                 for t in conflicts { *t.slot(&mut self.config) = old; }
                 *target.slot(&mut self.config) = vk;
                 fx.save_config = true;
@@ -1054,6 +1060,8 @@ impl MpMenuController {
     fn apply_action(&mut self, action: UiAction, fx: &mut MenuSideEffects) {
         match action {
             UiAction::Opened => {
+                self.deck_sync();
+                if self.ui.menu.current_page_id()=="duo_deck"{self.deck_refresh();}
                 self.duo_refresh();
                 self.sync_about_labels();
                 self.sync_host_page();
@@ -1073,6 +1081,7 @@ impl MpMenuController {
                 }
             }
             UiAction::PageChanged(page_id) => {
+                if page_id=="duo_deck"{self.deck_refresh();}
                 self.duo_refresh();
                 if page_id == "profile" || page_id == "character" {
                     if page_id == "profile" && crate::profile::is_previewing() {
@@ -1112,6 +1121,9 @@ impl MpMenuController {
                     }
                 }
             }
+            UiAction::Triggered(id) if id.starts_with("deck_open:") => self.deck_open(&id[10..],fx),
+            UiAction::ChoiceChanged{id,index,..} if id=="deck_filter"=>{self.deck_filter=index.min(3);self.deck_refresh();},
+            UiAction::ChoiceChanged{id,index,..} if id=="deck_style"=>{self.config.deck_style=index.min(2) as u8;self.deck_refresh();fx.save_config=true;},
             UiAction::Triggered(id) if id == "settings_ui_move" => {
                 self.moving = Some((self.config.ui_offset_x, self.config.ui_offset_y));
                 self.set_item_label("duo_interface", "settings_ui_move", "Стрелки для перемещения, Enter сохранить, Esc отменить");
@@ -2647,6 +2659,7 @@ fn build_mp_menu(
     Menu::new(vec![
         root,
         search,
+        MenuPage::new("duo_deck","Command Deck",vec![MenuItem::label("deck_load","Быстрый доступ","")]).with_wide(true).with_max_visible_rows(12),
         profile_controls,duo_solo(),duo_cheats(&config.duo),duo_health(),duo_team(),duo_signals(config),duo_storage(&config.duo),duo_service(),interface,duo_garage(&config.duo),duo_routes(&config.duo),duo_meter_style(&config.duo),duo_page(),duo_speed_page(&config.duo),duo_world_page(&config.duo),duo_time_page(&config.duo),duo_sky_page(&config.duo),duo_city_page(&config.duo),duo_story_page(&config.duo),duo_hero_page(config),
         profile,
         account,
@@ -2667,6 +2680,8 @@ fn build_mp_menu(
     ])
     .with_placement(config.menu_placement())
 }
+
+include!("deck.rs");
 
 #[cfg(test)]
 mod tests {
@@ -2872,11 +2887,11 @@ mod tests {
         assert!(!ctrl.ui.is_visible());
         assert!(ctrl.ui.hud.is_empty());
 
-        // Open menu -> bottom-right shows "DUO 2.4 RU · Vice Link 0.17.1", top-left stays empty.
+        // Open menu -> bottom-right shows "DUO 2.5 RU · Vice Link 0.17.1", top-left stays empty.
         ctrl.handle_event(InputEvent::ToggleOpen);
         assert!(ctrl.ui.menu.is_open());
         assert_eq!(ctrl.ui.hud.top_left, "");
-        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.4 RU · Vice Link 0.17.1");
+        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.5 RU · Vice Link 0.17.1");
 
         // Navigate to Interface -> Preview HUD -> turn On.
         select_row(&mut ctrl, "interface");
@@ -2887,7 +2902,7 @@ mod tests {
         ctrl.handle_event(InputEvent::Select);
         assert!(ctrl.preview_hud);
         assert_eq!(ctrl.ui.hud.top_left, "— мс · 1/8 · Ведущий Tide");
-        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.4 RU · Vice Link 0.17.1");
+        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.5 RU · Vice Link 0.17.1");
 
         // Close menu -> Preview HUD stays visible with both corners.
         let fx = ctrl.handle_event(InputEvent::ToggleOpen);
@@ -2895,7 +2910,7 @@ mod tests {
         assert!(!ctrl.ui.menu.is_open());
         assert!(ctrl.ui.is_visible());
         assert_eq!(ctrl.ui.hud.top_left, "— мс · 1/8 · Ведущий Tide");
-        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.4 RU · Vice Link 0.17.1");
+        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.5 RU · Vice Link 0.17.1");
 
         // Verify layout renders the em-dash and middle dot without falling back to '?'; with the
         // menu closed the only shapes are the status pill's shadow, fill and outline (0.15.0).
@@ -2998,7 +3013,7 @@ mod tests {
         // Live HUD is always shown while connected, even when menu is closed.
         assert!(ctrl.ui.is_visible());
         assert_eq!(ctrl.ui.hud.top_left, "46 мс · 3/8 · Ведущий Tide");
-        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.4 RU · Vice Link 0.17.1");
+        assert_eq!(ctrl.ui.hud.bottom_right, "DUO 2.5 RU · Vice Link 0.17.1");
 
         // With presence notice active.
         ctrl.sync_session(&connected_snap, &host_snap, Some("Alex вошёл в игру"));
@@ -3114,7 +3129,7 @@ mod tests {
                 .find(|i| i.id == id)
                 .and_then(MenuItem::right_text)
         };
-        assert_eq!(val("about_version").as_deref(), Some("DUO 2.4 RU · Vice Link 0.17.1"));
+        assert_eq!(val("about_version").as_deref(), Some("DUO 2.5 RU · Vice Link 0.17.1"));
         // Technical rows (load path, hook owner, position) are not shown to players any more.
         for gone in ["about_load_path", "about_menu_detected", "about_hub_owner", "about_player_pos"] {
             assert!(val(gone).is_none(), "{gone} still on the About page");

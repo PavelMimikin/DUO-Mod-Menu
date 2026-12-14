@@ -554,6 +554,7 @@ fn revamp_footer_keys(menu: &Menu, page: &MenuPage) -> Vec<(String, String)> {
         _ => "Выбрать".to_owned(),
     };
     let enter = page.enter_hint.clone().unwrap_or(enter);
+    if page.selected_item().is_some_and(|i|menu.feature_labels.contains_key(&i.id))&&!menu.is_editing_text(){return vec![(menu.nav_labels[4].clone(),enter),("F6".into(),"Бинд".into()),("F7".into(),"Избранное".into())];}
     vec![(menu.nav_labels[4].clone(), enter), (menu.nav_labels[5].clone(), back), (format!("{} {}",menu.nav_labels[0],menu.nav_labels[1]), "Пункты".into())]
 }
 
@@ -636,11 +637,11 @@ fn layout_menu_page_revamp(b: &mut QuadBuilder<'_>, menu: &Menu, page: &MenuPage
     }
 
     let safe_margin = (24.0 * scale).round();
-    let base_w = if page.id == "root" && menu.page("duo_world").is_some() { 380.0 } else if menu.page("duo_world").is_some() { 590.0 } else if page.wide { 560.0 } else { 440.0 };
+    let base_w = if page.id == "root" && menu.page("duo_world").is_some() { 380.0 } else if menu.page("duo_world").is_some() { match menu.deck_style{1=>590.0,2=>420.0,_=>720.0} } else if page.wide { 560.0 } else { 440.0 };
     let panel_w = (base_w * scale).round().min((vw - safe_margin * 2.0).max(220.0));
 
     let pad_x = (20.0 * scale).round();
-    let row_h = (if menu.page("duo_world").is_some() { if page.id == "root" { 48.0 } else if menu.compact { 38.0 } else { 48.0 } } else { 40.0 } * scale).round();
+    let row_h = (if menu.page("duo_world").is_some() { if page.id == "root" { 48.0 } else if menu.compact || menu.deck_style==1 { 38.0 } else { 48.0 } } else { 40.0 } * scale).round();
     let input_row_h = (66.0 * scale).round();
     let footer_h = (46.0 * scale).round();
     let tabs = page.id!="root" && menu.page("duo_world").is_some() && panel_w>=430.0*scale;
@@ -696,7 +697,25 @@ fn layout_menu_page_revamp(b: &mut QuadBuilder<'_>, menu: &Menu, page: &MenuPage
                 if is_selected {
                     draw_selection(b, sel_x, cursor_y, sel_w, row_h, scale);
                 }
-                layout_standard_row_revamp(b, panel.x + pad_x + (6.0 * scale).round(), row_right_edge, cursor_y, inner_w - (6.0 * scale).round(), row_h, item, is_selected, item_px, scale);
+                let label=menu.feature_labels.get(&item.id);
+                let mut right=row_right_edge;
+                let mut available=inner_w-(6.0*scale).round();
+                if let Some((key,fav))=label{
+                    let width=(if menu.deck_style==2{76.0}else{108.0}*scale).min(available*0.32);
+                    let x=right-width;let h=24.0*scale;let y=cursor_y+(row_h-h)*0.5;
+                    if menu.deck_style==0&&!is_selected{
+                        b.push_round_rect(sel_x,cursor_y+2.0*scale,sel_w,row_h-4.0*scale,7.0*scale,t::RAISED);
+                    }
+                    let color=if key=="+ Bind"{t::MUTED}else{t::ACCENT};
+                    b.push_round_rect(x,y,width,h,5.0*scale,t::SURFACE_SOLID);
+                    b.push_outline(x,y,width,h,5.0*scale,scale.max(1.0),if key=="+ Bind"{t::HAIRLINE}else{t::ACCENT_LINE});
+                    let caption=if *fav{format!("* {key}")}else{key.clone()};
+                    let px=11.0*scale;let fitted=b.atlas.truncate_to_width(px,&caption,(width-8.0*scale).max(1.0));
+                    let tw=b.atlas.measure_text(px,&fitted).width;
+                    b.push_text(x+(width-tw)*0.5,y+5.0*scale,px,&fitted,color,false);
+                    right=x-9.0*scale;available-=width+9.0*scale;
+                }
+                layout_standard_row_revamp(b, panel.x + pad_x + (6.0 * scale).round(), right, cursor_y, available.max(36.0), row_h, item, is_selected, item_px, scale);
                 row_h
             }
         };

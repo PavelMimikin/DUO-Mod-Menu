@@ -1235,6 +1235,8 @@ pub struct Menu {
     pub zoom:u8,
     pub compact:bool,
     pub nav_labels:[String;6],
+    pub feature_labels:std::collections::BTreeMap<String,(String,bool)>,
+    pub deck_style:u8,
     pub open: bool,
     pub placement: MenuPlacement,
     pub pages: Vec<MenuPage>,
@@ -1258,6 +1260,7 @@ impl Menu {
         Self {
             zoom:100,compact:false,
             nav_labels:["↑","↓","←","→","Enter","Backspace"].map(str::to_owned),
+            feature_labels:Default::default(),deck_style:0,
             open: false,
             placement: MenuPlacement::default(),
             pages,

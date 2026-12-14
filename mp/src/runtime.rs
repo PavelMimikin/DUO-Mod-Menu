@@ -597,6 +597,8 @@ fn run_ui_input_loop(
     let mut chat_key_was_down = false;
     let mut overlays_were_animating = false;
     let mut key_capture = input::KeyCapture::default();
+    let mut deck_previous=std::collections::BTreeSet::<String>::new();
+    let mut deck_edit_previous=[false;2];
 
     while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
         let now = Instant::now();
@@ -776,7 +778,12 @@ fn run_ui_input_loop(
         let was_binding=ctrl.is_binding();
         let mut fx = if was_binding {
             match key_capture.poll(ctrl.binding_accepts_nav()) {
-                Some(input::BindPress::Key(vk)) => { let chord=if ctrl.binding_accepts_ctrl() && input::key_down(0x11) {vk|0x100}else{vk}; ctrl.finish_binding(Some(chord)) },
+                Some(input::BindPress::Key(vk)) => {
+                    let chord=if ctrl.is_feature_binding(){
+                        vk | (if input::key_down(0x11){0x100}else{0}) | (if input::key_down(0x12){0x200}else{0}) | (if input::key_down(0x10){0x400}else{0})
+                    }else if ctrl.binding_accepts_ctrl() && input::key_down(0x11){vk|0x100}else{vk};
+                    ctrl.finish_binding(Some(chord))
+                },
                 Some(input::BindPress::Cancel) => ctrl.finish_binding(None),
                 None => crate::menu::MenuSideEffects::default(),
             }
@@ -828,6 +835,17 @@ fn run_ui_input_loop(
         let held=|vk|focus && input::key_down(vk);
         let keys=ctrl.config.duo.shortcuts.map(|vk| held((vk&0xff) as i32) && held(0x11)==(vk&0x100!=0));
         let old_keys=std::mem::replace(&mut ctrl.duo_keys,keys);
+        let deck_now=ctrl.deck_pressed();
+        let deck_fire=deck_now.difference(&deck_previous).next().cloned();
+        deck_previous=deck_now;
+        let edit_now=[held(0x75),held(0x76)];
+        let edit_old=std::mem::replace(&mut deck_edit_previous,edit_now);
+        if !was_binding && !typing && !ctrl.ui.is_typing_text() && !ctrl.is_binding() && ctrl.ui.menu.confirm_dialog.is_none(){
+            if ctrl.ui.menu.is_open(){
+                if edit_now[0]&&!edit_old[0]{ctrl.deck_edit(true,&mut fx);}
+                else if edit_now[1]&&!edit_old[1]{ctrl.deck_edit(false,&mut fx);}
+            }else if let Some(id)=deck_fire{ctrl.deck_execute(&id,&mut fx);}
+        }
         if !was_binding && !typing && !ctrl.ui.is_typing_text() && !ctrl.is_binding() && ctrl.ui.menu.confirm_dialog.is_none() {
             if ctrl.ui.menu.is_open(){
                 if keys[6]&&!old_keys[6] {ctrl.cycle_duo_tab(1);}
