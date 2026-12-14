@@ -219,6 +219,16 @@ pub fn reset() {
 mod tests {
     use super::*;
     #[test]
+    fn garage_search_and_candidates(){
+        let results=search_cars("banshee",None);
+        assert!(results.iter().any(|r|r.2=="Banshee"));
+        assert!(search_cars("not a model",None).is_empty());
+        assert_eq!(search_cars("",Some(0)).len(),cars(0).len());
+        assert_eq!(spawn_candidates([10.,20.,5.],[0.,1.,0.],1,0)[0],[10.,30.,5.]);
+        assert_eq!(spawn_candidates([10.,20.,5.],[0.,1.,0.],1,1)[0],[0.,20.,5.]);
+        assert!(spawn_candidates([10.,20.,5.],[0.;3],1,0).is_empty());
+    }
+    #[test]
     fn catalog_and_choices() {
         let mut keys = std::collections::BTreeSet::new();
         for i in 0..9 {

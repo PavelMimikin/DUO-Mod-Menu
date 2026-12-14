@@ -1082,6 +1082,7 @@ impl MpMenuController {
             }
             UiAction::PageChanged(page_id) => {
                 if page_id=="duo_deck"{self.deck_refresh();}
+                if page_id=="garage_catalog"{self.garage_search("",None);}
                 self.duo_refresh();
                 if page_id == "profile" || page_id == "character" {
                     if page_id == "profile" && crate::profile::is_previewing() {

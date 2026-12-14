@@ -170,15 +170,15 @@ fn garage_options_page(d:&ds::Settings)->MenuPage{
 impl MpMenuController{
     fn garage_search(&mut self,query:&str,cat:Option<u8>){
         let mut rows=vec![MenuItem::text_input("garage_query","Поиск по всему каталогу",
-            TextInputField::new("Название / 0x…",64).with_value(query))];
+            TextInputField::new("Название / 0x…",64).with_value(query)),MenuItem::label("garage_result","Статус",rd::status().0)];
         for (c,n,name,key) in rd::search_cars(query,cat){
             rows.push(MenuItem::action(format!("garage_car:{c}:{n}"),name)
                 .with_detail(format!("{} · 0x{key:016X}",rd::GROUPS[c as usize])));
         }
-        if rows.len()==1{rows.push(MenuItem::label("garage_none","Модели не найдены",""));}
+        if rows.len()==2{rows.push(MenuItem::label("garage_none","Модели не найдены",""));}
         self.ui.with_menu_mut(|m|if let Some(p)=m.page_mut("garage_catalog"){
             p.title=cat.map(|c|rd::GROUPS[c as usize].to_owned()).unwrap_or_else(||"Поиск транспорта".into());
-            p.items=rows;p.selected=if p.items.get(1).is_some_and(MenuItem::is_selectable){1}else{0};p.scroll_offset=0;p.sync_scroll();
+            p.items=rows;p.selected=if p.items.get(2).is_some_and(MenuItem::is_selectable){2}else{0};p.scroll_offset=0;p.sync_scroll();
         });
     }
     fn garage_select(&mut self,id:&str,fx:&mut MenuSideEffects){
@@ -304,7 +304,7 @@ impl MpMenuController {
             for i in &mut p.items {
                 let before = i.clone();
                 match i.id.as_str() {
-                    "d_vehicle_result" | "d_route_result" => duo_label(i, msg),
+                    "d_vehicle_result" | "d_route_result" | "garage_result" => duo_label(i, msg),
                     "d_undo" => i.enabled = back,
                     "d_pos" => duo_label(
                         i,

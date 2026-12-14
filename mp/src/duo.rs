@@ -370,7 +370,7 @@ impl MpMenuController {
             return;
         }
         let page = self.ui.menu.current_page_id().to_owned();
-        if matches!(page.as_str(), "duo_routes" | "duo_garage" | "duo_service") {
+        if matches!(page.as_str(), "duo_routes" | "duo_garage" | "duo_service" | "garage_catalog") {
             self.road_refresh(&page);
             return;
         }

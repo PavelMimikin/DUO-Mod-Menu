@@ -488,6 +488,12 @@ impl Driver {
     fn prune_spawned(&mut self,w:&World){
         self.spawned.retain(|(raw,key)|preview_key(*raw,w.r)==Some(*key));
     }
+    fn can_remove_spawned(&self,w:&World,index:usize)->bool{
+        let Some(&(raw,key))=self.spawned.get(index)else{return false;};
+        if preview_key(raw,w.r)!=Some(key)||w.get(w.r.current_vehicle)==Some(raw){return false;}
+        let seats=read_vehicle_seats(w.g,w.base,w.r,None,None,raw);
+        seats.max_seats>0&&seats.driver.is_none()&&!seats.occupants.iter().any(Option::is_some)
+    }
     fn remove_spawned(&mut self,w:&World,index:usize)->bool{
         let Some(&(raw,key))=self.spawned.get(index)else{return false;};
         if preview_key(raw,w.r)!=Some(key){self.spawned.remove(index);return true;}
@@ -578,7 +584,7 @@ impl Driver {
                 let mut opts=match a{Action::SpawnConfigured(_,_,o)=>o,_=>road::SpawnOptions::default()};
                 if !self.solo{opts.inside=false;opts.replace=false;}
                 self.prune_spawned(w);
-                if self.solo && self.spawned.len()>=opts.limit.clamp(2,20) as usize && !self.remove_spawned(w,0){
+                if self.solo && self.spawned.len()>=opts.limit.clamp(2,20) as usize && !(0..self.spawned.len()).any(|i|self.can_remove_spawned(w,i)){
                     return Err("Лимит: освободите ранее созданную машину");
                 }
                 if !road::known(k) {
@@ -716,6 +722,12 @@ impl Driver {
                                 }
                             }
                             if opts.replace{for i in (0..self.spawned.len()).rev(){let _=self.remove_spawned(&w,i);}}
+                            else {
+                                while self.spawned.len()>=opts.limit.clamp(2,20) as usize {
+                                    let Some(i)=(0..self.spawned.len()).find(|&i|self.can_remove_spawned(&w,i)) else{break;};
+                                    if !self.remove_spawned(&w,i){break;}
+                                }
+                            }
                             self.spawned.push((raw,key));
                         }
                     }

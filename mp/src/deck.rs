@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Native Command Deck. All controls refer to the existing game handlers, never JS simulations.
-const DECK_PAGES: &[&str] = &["duo_cheats","duo_health","duo_signals","duo_story","duo_hero","duo_world","duo_time","duo_sky","duo_city","duo_garage","duo_service","duo_routes","duo_interface","duo_speed","duo_style","duo_storage"];
+const DECK_PAGES: &[&str] = &["duo_cheats","duo_health","duo_signals","duo_story","duo_hero","duo_world","duo_time","duo_sky","duo_city","duo_garage","garage_options","duo_service","duo_routes","duo_interface","duo_speed","duo_style","duo_storage"];
 fn deck_item(page:&str,item:&MenuItem)->bool {
     DECK_PAGES.contains(&page) && item.id.starts_with("d_")
         && !matches!(item.id.as_str(),"d_preview_once"|"d_mode")
